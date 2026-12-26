@@ -47,7 +47,9 @@ priv fn client(s: Session) -> str {
 }
 
 priv fn discover(mut s: Session) needs { Needs } fails { Error } {
+    let interrupt = s.ep.interrupt
     s.ep = Discovery.resolve(s.ep)
+    s.ep.interrupt = interrupt
     let caps = get_data(s.ep,"/capabilities")?
     s.features = get(caps,"features")
     for k in ["inputLifecycle","globalEvents","promptAdmission","steering","queueEditor"] {
@@ -59,6 +61,8 @@ priv fn discover(mut s: Session) needs { Needs } fails { Error } {
 
 priv fn detach(mut s: Session) needs { Socket } {
     close_stream(mut s.stream)
+    // An interrupted run still says goodbye.
+    s.ep.interrupt = -1
     // Best effort on shutdown. A restarted daemon has already lost this attachment.
     if s.base != "" { let _ = request(s.ep,"DELETE","${s.base}/client?owner=${s.owner}") ?? return }
 }

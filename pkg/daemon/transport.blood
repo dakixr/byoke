@@ -1,7 +1,7 @@
 namespace daemon
 
 /// What every command here needs. The daemon's own loop adds its connections.
-priv bundle Basics = { Native, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Stdio }
+priv bundle Basics = { wire.User, Native, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Stdio }
 priv bundle Needs = { Net, Basics }
 
 priv struct Response { status: u64 = 200, body: str = "" }

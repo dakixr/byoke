@@ -14,11 +14,11 @@ pub fn Hub.spawn(mut h: Hub, env: str) -> i32 needs { HubNeeds } fails { std.os.
 
     let (mine,theirs) = std.os.unix_pair()?
     let stream = std.os.into_raw(move mine)
-    errdefer drop_fd(stream)
+    errdefer wire.close(stream)
     defer std.os.close_quiet(move theirs)
     let control = control_pair()?
-    errdefer drop_fd(control.a)
-    defer drop_fd(control.b)
+    errdefer wire.close(control.a)
+    defer wire.close(control.b)
     let now = FileLimit {}
     let _ = Native.getrlimit(file_limit_kind(),mut now)?
     if control.b.to_u64()+SPARE>now.soft { fail std.os.Errno {code:std.os.EMFILE} }
@@ -32,8 +32,8 @@ pub fn Hub.spawn(mut h: Hub, env: str) -> i32 needs { HubNeeds } fails { std.os.
 priv fn control_pair() -> SocketPair needs { Native, std.os.Libc } fails { std.os.Errno } {
     let pair = SocketPair {}
     let _ = Native.socketpair(std.os.AF_UNIX,2,0,mut pair)?
-    errdefer { drop_fd(pair.a)
-        drop_fd(pair.b) }
+    errdefer { wire.close(pair.a)
+        wire.close(pair.b) }
     for fd in [pair.a,pair.b] { let _ = std.os.Libc.fcntl(fd,2,std.os.FD_CLOEXEC)? }
     std.os.fcntl_nonblocking(pair.a,true)?
     pair

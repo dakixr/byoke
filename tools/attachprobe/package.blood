@@ -3,6 +3,7 @@ Package {
     entry: "attachprobe.main"
     ffi: Ffi {}
     deps: [
+        Dep { name: "wire", caps: [.Net], allow_ffi: true }
         Dep { name: "attach", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "cli", caps: [.Clock, .Env, .Fs, .Process, .Random], allow_ffi: true }
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }

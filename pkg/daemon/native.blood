@@ -3,7 +3,6 @@ namespace daemon
 /// What Blood's library leaves out: a few system calls, and the C in `files.c`, `process.c` and `assets.c`.
 pub shareable extern service Native {
     priv fn getpid() -> i32 = "getpid";
-    priv fn getuid() -> u32 = "getuid";
     priv fn umask(mode: u32) -> u32 = "umask";
     priv fn getrlimit(kind: i32, mut limit: FileLimit) -> i32 fails { std.os.Errno } = "getrlimit";
     priv fn setrlimit(kind: i32, limit: FileLimit) -> i32 fails { std.os.Errno } = "setrlimit";

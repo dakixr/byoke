@@ -44,6 +44,7 @@ int32_t yb_autostart(const char *path,size_t len,const char *env,size_t n) {
         if(fd<0 || chdir("/")) _exit(1);
         for(int i=0;i<3;i++) if(dup2(fd,i)<0) _exit(1);
         if(fd>2) close(fd);
+        usual_signals();
         char *argv[]={exe,"serve","--daemon",NULL};
         execve(exe,argv,vars);
         _exit(127);

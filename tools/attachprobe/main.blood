@@ -3,7 +3,7 @@ namespace attachprobe
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys,
-        terminal.TermWakeSys, std.tasks.PoolTasks, attach.Socket, attach.Fixed } {
+        terminal.TermWakeSys, std.tasks.PoolTasks, wire.User, attach.Fixed } {
         let args = std.os.args()
         let endpoint = attach.Endpoint { socket: std.sys.Env.var("ATTACH_SOCKET") ?? "",
             address: std.sys.Env.var("ATTACH_ADDRESS") ?? "", token: std.sys.Env.var("ATTACH_TOKEN") ?? "" }

@@ -12,7 +12,7 @@ priv fn open_hub(base: str, port: u16, fallback: bool, signals: std.sys.SignalWa
     let _ = Native.umask(63)
     let _ = try std.sys.Fs.create_dir_mode(base,448)
     let st = std.os.lstat(base)?
-    if std.sys.stat_mode(st)&61440!=16384 || std.sys.stat_uid(st)!=Native.getuid() { fail refused }
+    if std.sys.stat_mode(st)&61440!=16384 || std.sys.stat_uid(st)!=wire.user_id() { fail refused }
     let folder = std.sys.Fs.open(base,.Read)?
     defer std.os.close_quiet(move folder)
     std.os.fchmod(folder.borrow().raw_fd(),448)?
@@ -59,9 +59,9 @@ pub fn Hub.finish(mut h: Hub) needs { HubNeeds } {
     Hub.flush(mut h)
     for id in h.peers.keys_view().to_vec() { Hub.close(mut h,id) }
     std.sys.Poll.close(mut h.poller) ?? ()
-    drop_fd(h.unix)
-    drop_fd(h.tcp)
+    wire.close(h.unix)
+    wire.close(h.tcp)
     std.os.unlink_quiet("${h.home}/daemon.json")
     std.os.unlink_quiet("${h.home}/daemon.sock")
-    drop_fd(h.lock)
+    wire.close(h.lock)
 }

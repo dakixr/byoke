@@ -1,0 +1,97 @@
+/// Nonblocking client connections to a daemon on this computer, and waiting on their descriptors.
+/// Both the daemon's own client and the terminal use it, so the check of who listens is in one place.
+namespace wire
+
+pub shareable extern service User { priv fn id() -> u32 = "getuid" }
+
+pub enum Address { Unix(str), Loopback(u16) }
+
+pub fn user_id() -> u32 needs { User } { User.id() }
+
+/// Whether the program at the other end of a Unix socket runs as this user.
+pub fn is_own(fd: std.os.Fd) -> bool needs { User, std.os.Libc } {
+    let peer = std.os.unix_peer(fd) ?? return false
+    peer.uid() == User.id()
+}
+
+/// Connects and sends `request`. No step takes longer than `patience_ms`. A Unix peer that is not this
+/// user's gets nothing, because a request can carry the caller's environment.
+pub fn connect(to: Address, request: [u8], patience_ms: i32) -> Option<i32> needs { User, std.os.Libc } {
+    let fd = match to {
+        .Unix(path) => connect_unix(path,patience_ms)?,
+        .Loopback(port) => connect_loopback(port,patience_ms)?,
+    }
+    let trusted = if to is .Unix(_) { is_own(fd) } else { true }
+    if !trusted || !send(fd,request,patience_ms) {
+        std.os.close_quiet(move fd)
+        return .None
+    }
+    .Some(std.os.into_raw(move fd))
+}
+
+priv fn connect_unix(path: str, patience_ms: i32) -> Option<std.os.Fd> needs { std.os.Libc } {
+    if !path.starts_with("/") { return .None }
+    let waited: i32 = 0
+    while true {
+        match try std.os.unix_connect_nonblocking(path) {
+            .Ok(fd) => return .Some(fd),
+            // The daemon's queue is full.
+            .Err(e) => if (e.code != std.os.EAGAIN && e.code != std.os.EINPROGRESS) || waited >= patience_ms { return .None },
+        }
+        let _ = std.os.term_poll(-1,0,20)
+        waited += 20
+    }
+    .None
+}
+
+priv fn connect_loopback(port: u16, patience_ms: i32) -> Option<std.os.Fd> needs { std.os.Libc } {
+    let limit = std.os.Timespec { sec: (patience_ms / 1000).to_i64(), nsec: ((patience_ms % 1000) * 1_000_000).to_i64() }
+    let fd = std.os.tcp_connect_addr(std.sys.SocketAddr.localhost(port),.Some(limit)) ?? return .None
+    if (try std.os.set_nonblocking(fd)).is_err() {
+        std.os.close_quiet(move fd)
+        return .None
+    }
+    .Some(fd)
+}
+
+priv fn send(fd: std.os.Fd, request: [u8], patience_ms: i32) -> bool needs { std.os.Libc } {
+    let at: u64 = 0
+    while at < request.len {
+        match try std.os.send(fd,request[at..request.len]) {
+            .Ok(n) => {
+                if n == 0 { return false }
+                at += n
+            },
+            .Err(e) => if e.code != std.os.EAGAIN || std.os.term_poll(fd.borrow().raw_fd(),std.os.POLLOUT,patience_ms) <= 0 { return false },
+        }
+    }
+    true
+}
+
+/// Bytes read, 0 at the end, -1 for a peer that is lost or silent for `patience_ms`.
+pub fn receive(fd: i32, mut buf: Vec<u8>, patience_ms: i32 = 0) -> i64 needs { std.os.Libc } {
+    while true {
+        let n = std.os.Libc.read(fd,mut buf) catch { e => {
+            if !is_passing(e) || (e.code == std.os.EAGAIN && std.os.term_poll(fd,std.os.POLLIN,patience_ms) <= 0) { return -1 }
+            continue
+        }}
+        return n
+    }
+    -1
+}
+
+/// Waits until `fd` or `other` has something to read, without reading it. 1 for `fd`, 0 for anything else,
+/// -1 on failure. A negative descriptor is left out, so two of them just let the time pass.
+pub fn wait(fd: i32, other: i32, ms: i32) -> i32 needs { std.os.Libc } {
+    let batch = std.os.poll_batch(fd,std.os.POLLIN)
+    batch.items[1] = std.os.PollFd { fd: other, events: std.os.POLLIN, revents: 0 }
+    let _ = std.os.Libc.poll(mut batch,std.ffi.CNfds.from_u64(2),ms) catch { e => return if is_passing(e) { 0 } else { -1 } }
+    if batch.items[0].revents != 0 { 1 } else { 0 }
+}
+
+/// Whether the call may simply be repeated later.
+pub fn is_passing(e: std.os.Errno) -> bool { e.code == std.os.EAGAIN || e.code == std.os.EINTR }
+
+pub fn close(fd: i32) needs { std.os.Libc } {
+    if fd >= 0 { std.os.close_quiet(std.os.from_raw(fd)) }
+}

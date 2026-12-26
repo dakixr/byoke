@@ -37,6 +37,7 @@ diagnostics and additional capabilities.
 | `pkg/cli` | `cli` | Terminal UI. Talks to the agent only through `cli.Backend` |
 | `pkg/bfd`, `pkg/bgrep` | `bfd`, `bgrep` | Vendored Blood search engines |
 | `pkg/daemon` | `daemon` | Per-user daemon, HTTP API, embedded web UI, one worker process per turn |
+| `pkg/wire` | `wire` | Client connections to the daemon, for `daemon` and `attach` |
 | `pkg/attach` | `attach` | `cli.Backend` and headless turns over the daemon's HTTP API |
 | `tools/fetch` | `fetch` | TLS test program |
 | `tools/daemonprobe` | `daemonprobe` | Daemon test program |

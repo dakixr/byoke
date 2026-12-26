@@ -79,7 +79,7 @@ priv struct Hub {
     stopping: bool = false
 }
 
-priv bundle HubNeeds = { Native, std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.ProcSys }
+priv bundle HubNeeds = { wire.User, Native, std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.ProcSys }
 
 priv layer Connected(hub: view std.sync.Shared<std.sync.Mutex<Hub>>): Net needs { HubNeeds } {
     fn next(mut buf: Vec<u8>) -> Arrival { hub.with_mutex({ mut h => h.next(mut buf) }) }
@@ -182,7 +182,7 @@ pub fn Hub.flush(mut h: Hub) needs { HubNeeds } {
 /// Writes what the peer takes now. False once it is lost, or finished.
 priv fn Hub.drain(mut h: Hub, mut p: Peer) -> bool needs { std.os.Libc } {
     while p.sent<p.out.len() {
-        let n = std.os.Libc.write(p.fd,p.out.view_range(p.sent,p.out.len())) catch { e => return passing(e) }
+        let n = std.os.Libc.write(p.fd,p.out.view_range(p.sent,p.out.len())) catch { e => return wire.is_passing(e) }
         if n<=0 { return false }
         p.sent+=n.to_u64()
     }
@@ -210,7 +210,7 @@ priv fn Hub.accept(mut h: Hub, local: bool) needs { HubNeeds } {
     for _i in 0..64 {
         let fd = std.os.accept_nonblocking(listener) ?? return
         // Only this user's own programs may use the Unix socket.
-        if h.clients>=CLIENTS || (local && !own_peer(fd)) {
+        if h.clients>=CLIENTS || (local && !wire.is_own(fd)) {
             std.os.close_quiet(move fd)
             continue
         }
@@ -254,23 +254,12 @@ pub fn Hub.close(mut h: Hub, id: i32) needs { HubNeeds } {
     if p.pid>0 { end_worker(p.pid) } else { h.clients-=1 }
     if p.watch!=0 { std.sys.Poll.deregister(mut h.poller,p.fd) ?? () }
     h.pending-=p.out.len()
-    drop_fd(p.control)
-    drop_fd(p.fd)
+    wire.close(p.control)
+    wire.close(p.fd)
 }
 
 /// Bytes read, 0 when there are none yet, -1 at the end.
 priv fn receive_some(fd: i32, mut buf: Vec<u8>) -> i64 needs { std.os.Libc } {
-    let n = std.os.Libc.read(fd,mut buf) catch { e => return if passing(e) { 0 } else { -1 } }
+    let n = std.os.Libc.read(fd,mut buf) catch { e => return if wire.is_passing(e) { 0 } else { -1 } }
     if n>0 { n } else { -1 }
-}
-
-priv fn passing(e: std.os.Errno) -> bool { e.code==std.os.EAGAIN || e.code==std.os.EINTR }
-
-priv fn own_peer(fd: std.os.Fd) -> bool needs { Native, std.os.Libc } {
-    let peer = std.os.unix_peer(fd) ?? return false
-    peer.uid()==Native.getuid()
-}
-
-priv fn drop_fd(fd: i32) needs { std.os.Libc } {
-    if fd>=0 { std.os.close_quiet(std.os.from_raw(fd)) }
 }

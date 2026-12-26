@@ -1,7 +1,7 @@
 namespace daemon
 
 /// Pass argv without the executable name. Dispatch before loading any project config.
-pub fn command(args: Vec<str>) -> u8 needs { yoke.TurnNeeds, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.os.Libc, walk.DarwinBulkSys, std.sys.ProcSys, Native } {
+pub fn command(args: Vec<str>) -> u8 needs { yoke.TurnNeeds, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.os.Libc, walk.DarwinBulkSys, std.sys.ProcSys, wire.User, Native } {
     let name = args.get_cloned(0) ?? return 2
     let rest = args.slice(1,args.len())
     let code: u8 = match name {

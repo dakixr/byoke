@@ -1,0 +1,7 @@
+/// `wire`: connections from this user's programs to the daemon.
+Package {
+    name: "wire"
+    src: "."
+    caps: [.Net]
+    ffi: Ffi { symbols: ["getuid"] }
+}
