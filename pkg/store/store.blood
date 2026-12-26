@@ -2,7 +2,7 @@
 namespace store
 
 /// Close it with `Store.close`. Each process, and each thread that writes, opens its own.
-pub linear struct Store { priv db: bsqlite.Database, path: str }
+pub linear struct Store { priv db: bsqlite.Database, path: str, priv recent: Recent }
 
 /// Opens the database at `path`, creating it when it is missing.
 pub fn Store.open(path: str) -> Store needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
@@ -24,7 +24,7 @@ priv fn connect(path: str, create: bool) -> Store needs { std.sys.Fs, std.sys.Cl
     let deadline = std.sys.Clock.now() + BUSY_MS.to_u64() * 1_000_000
     while true {
         match move (try open_once(path, create)) {
-            .Ok(db) => return Store { db: move db, path: path.clone() },
+            .Ok(db) => return Store { db: move db, path: path.clone(), recent: Recent {} },
             // Another process may be creating the file, checkpointing or recovering it.
             .Err(.Busy) => if std.sys.Clock.now() >= deadline { fail .Busy },
             .Err(e) => fail e.clone(),

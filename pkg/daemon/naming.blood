@@ -29,7 +29,7 @@ priv fn naming_bytes(mut s: Server,mut db: store.Store,fd: i32,buf: [u8]) needs 
         let v=std.json.Value.parse_bytes(packet.bytes.view_of()) ?? .Null
         packet.bytes.clear()
         let kind=field(v,"event")
-        if kind=="observation" { record_observation(mut db,id,v)? }
+        if kind=="observation" { record_observation(mut s,mut db,id,v)? }
         if kind=="done" || kind=="failed" { return finish_naming(mut s,mut db,fd,field(v,"title"))? }
     }
     s.packets.insert(fd,packet)

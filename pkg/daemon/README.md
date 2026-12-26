@@ -89,7 +89,8 @@ Native delegates run as daemon sessions. ACP is excluded.
 
 Use the authenticated `/api/v1/session/{id}` routes below.
 
-- `GET request` returns the last completed model iteration's bounded preview.
+- `GET request` returns the last completed model iteration's bounded preview. The daemon
+  keeps it in memory while the session's worker lives, and then stores it.
   Its continuity field compares projected history with the previous request
   and response. Values are `initial`, `append_only`, `history_changed` and
   `configuration_changed`. An exact match does not guarantee a cache hit.

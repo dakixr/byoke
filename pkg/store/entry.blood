@@ -75,7 +75,11 @@ priv fn parse_json(s: str, what: str) -> std.json.Value fails { Error } {
 
 /// Reads a stored message. Images become their labels.
 pub fn parse_message(json: str, projected: str = "") -> yoke.Message fails { Error } {
-    let v = parse_json(json, "A stored message")?
+    read_message(parse_json(json, "A stored message")?, projected)?
+}
+
+/// The same for a message that is parsed already.
+pub fn read_message(v: std.json.Value, projected: str = "") -> yoke.Message fails { Error } {
     let name = yoke.opt_str(v, "role") ?? ""
     let role = match name {
         "system" => yoke.Role.System, "user" => yoke.Role.User, "assistant" => yoke.Role.Assistant, "tool" => yoke.Role.Tool,

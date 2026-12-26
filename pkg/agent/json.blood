@@ -52,8 +52,10 @@ pub fn json_str(s: str) -> str {
 }
 
 pub fn char_count(s: str) -> u64 {
+    // Every character has one byte that does not continue another.
+    let bytes: [u8] = s
     let n: u64 = 0
-    for _c in s.chars() { n += 1 }
+    for i in 0..bytes.len { n += if bytes[i] & 0xc0 == 0x80 { 0 } else { 1 } }
     n
 }
 

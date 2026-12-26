@@ -1,9 +1,9 @@
 namespace daemon
 
-priv layer Human(move mode: str, move manager: mcpclient.Manager, move provider: str, move model: str, move effort: str): yoke.Extensions needs { Net, std.sys.Stdio, mcpclient.Runtime, std.tasks.Tasks } {
+priv layer Human(move mode: str, move manager: mcpclient.Manager, move provider: str, move model: str, move effort: str, move told: std.sync.Shared<std.sync.Mutex<Vec<yoke.Message>>>): yoke.Extensions needs { Net, std.sys.Stdio, mcpclient.Runtime, std.tasks.Tasks } {
     defer mcpclient.Manager.close(move manager)
     fn observed(kind: str,messages: Vec<yoke.Message>,tools: str,reply: yoke.Reply) {
-        observe(provider,model,effort,kind,messages,tools,reply)
+        observe(provider,model,effort,kind,messages,tools,reply,if kind=="model_iteration" { unchanged(told,messages) } else { 0 })
     }
     fn blocked(call: yoke.ToolCall) -> Option<str> {
         let read = ["read","rg","fd","web_fetch","web_search","web_research","view_img","listen_audio","view_video","mcp_inspect","process_read","skill","thread_list","thread_read","task_status","orchestrator_capabilities"]

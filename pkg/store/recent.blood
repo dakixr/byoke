@@ -1,0 +1,48 @@
+/// The trees used last, so a long conversation is not read and checked again for each request.
+///
+/// The database stays the authority: a tree is used only while the session's row says it is still
+/// the same one, which also catches changes made by another process.
+namespace store
+
+/// Text kept in all, however many sessions that is.
+priv const KEPT_BYTES: u64 = 33_554_432
+
+priv struct Kept { tree: Tree, rev: u64, created: str, bytes: u64, used: u64 }
+
+pub struct Recent { trees: Map<str, Kept> = Map.new(), bytes: u64 = 0, clock: u64 = 0 }
+
+pub fn Recent.find(mut c: Recent, i: SessionInfo) -> Option<Tree> {
+    let k = c.trees.remove(i.id) ?? return .None
+    if k.rev != i.tree_rev || k.created != i.created_at || k.tree.len() != i.entry_count || k.tree.leaf_id() != i.leaf_id {
+        c.bytes -= k.bytes
+        return .None
+    }
+    c.clock += 1
+    k.used = c.clock
+    let tree = k.tree.clone()
+    c.trees.insert(i.id.clone(), move k)
+    .Some(tree)
+}
+
+/// `tree` must be exactly what is stored.
+pub fn Recent.keep(mut c: Recent, i: SessionInfo, tree: Tree) {
+    c.forget(i.id)
+    // Entries have some size of their own, however short their text is.
+    let bytes = i.message_bytes + tree.len() * 512
+    if bytes > KEPT_BYTES / 2 { return }
+    while c.bytes + bytes > KEPT_BYTES {
+        let oldest: Option<(str, u64)> = .None
+        for id in c.trees.keys_view() {
+            let k = c.trees.get_view(id) ?? continue
+            if oldest is .Some(o) { if k.used >= o.1 { continue } }
+            oldest = .Some((id.clone(), k.used))
+        }
+        let .Some(o) = oldest else { break }
+        c.forget(o.0)
+    }
+    c.clock += 1
+    c.bytes += bytes
+    c.trees.insert(i.id.clone(), Kept { tree: tree.clone(), rev: i.tree_rev, created: i.created_at.clone(), bytes, used: c.clock })
+}
+
+pub fn Recent.forget(mut c: Recent, id: str) { if c.trees.remove(id) is .Some(k) { c.bytes -= k.bytes } }

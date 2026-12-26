@@ -30,6 +30,9 @@ def run(binary):
                 snapshot["continuity"],
             )
             assert marker in json.dumps(snapshot["messages"])
+            # Workers only send what is new. Together it is still the whole request.
+            assert len(snapshot["messages"]) == snapshot["totalMessages"], snapshot
+            assert text in snapshot["messages"][-1]["text"] or snapshot["messages"][-1]["role"] == "tool", snapshot["messages"][-1]
 
         with start(binary, home) as (_, record):
             result = call(

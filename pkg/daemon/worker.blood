@@ -33,9 +33,8 @@ priv fn serialized(m: yoke.Message) -> str {
     store.message_json(m,store.Extra {phase:m.phase.clone(),reasoning_signature:m.reasoning_signature.clone()})
 }
 priv fn unpack(item: std.json.Value) -> yoke.Message fails { store.Error } {
-    let raw = field(item,"message")
-    let m = store.parse_message(raw,field(item,"projection"))?
-    let body = std.json.Value.parse(raw) ?? .Null
+    let body = item.get_view("message") ?? fail store.Error.Invalid {message:"A message is missing."}
+    let m = store.read_message(body,field(item,"projection"))?
     m.tool_context=yoke.flag(body,"tool_context")
     if body.get_view("content") is .Some(parts) {
         if parts.is_array() {
@@ -79,7 +78,9 @@ priv fn work() -> u8 needs { Net, yoke.TurnNeeds, std.sys.Env, std.sys.Stdio, st
             defer mcpclient.Manager.close(move manager)
             let current=job.clone()
             let code: u8 = 2
-            while code==2 { code=dispatch(mut s,mut current,manager,mut epoch) }
+            let told: std.sync.Shared<std.sync.Mutex<Vec<yoke.Message>>>=Shared.new_mutex([])
+            while code==2 { code=dispatch(mut s,mut current,manager,mut epoch,told) }
+            Shared.release_mutex(move told)
             code
         }
         token.cancel()
@@ -214,7 +215,7 @@ priv fn execute(mut s: yoke.Session,job: std.json.Value,epoch: store.ProviderEpo
     let messages: Vec<str> = []
     for i in before..s.messages.len() {
         let m = s.messages[i]
-        messages.push(yoke.Obj.new().str("message",serialized(m)).str("projection",m.projected).done())
+        messages.push(yoke.Obj.new().raw("message",serialized(m)).str("projection",m.projected).done())
     }
     let checkpoints: Vec<str> = []
     for c in s.checkpoints {
@@ -227,7 +228,7 @@ priv fn execute(mut s: yoke.Session,job: std.json.Value,epoch: store.ProviderEpo
     0
 }
 
-priv fn dispatch(mut session: yoke.Session, mut job: std.json.Value,manager: mcpclient.Manager,mut epoch: store.ProviderEpoch) -> u8
+priv fn dispatch(mut session: yoke.Session, mut job: std.json.Value,manager: mcpclient.Manager,mut epoch: store.ProviderEpoch,told: std.sync.Shared<std.sync.Mutex<Vec<yoke.Message>>>) -> u8
     needs { Net, yoke.TurnNeeds, mcpclient.Runtime, std.sys.Random, std.sys.Env, std.sys.Stdio } {
     let p = session.provider.clone()
     try {
@@ -236,13 +237,13 @@ priv fn dispatch(mut session: yoke.Session, mut job: std.json.Value,manager: mcp
             config.session_id = .Some(p.session_id.clone())
             let client = codex.open(config)?
             let state = std.sync.Mutex.new<codex.Client>(move client)
-            provide { codex.Model(move state) } { jobs(mut session,mut job,manager,mut epoch) }
+            provide { codex.Model(move state) } { jobs(mut session,mut job,manager,mut epoch,told) }
         } else if p.name == "zai" {
             let config = zai.Config.new(p.api_key, .Some(p.model.clone()), p.effort)?
             config.base_url = p.base_url.clone()
-            provide { zai.Model(move config) } { jobs(mut session,mut job,manager,mut epoch) }
+            provide { zai.Model(move config) } { jobs(mut session,mut job,manager,mut epoch,told) }
         } else {
-            provide { yoke.Chat(move p) } { jobs(mut session,mut job,manager,mut epoch) }
+            provide { yoke.Chat(move p) } { jobs(mut session,mut job,manager,mut epoch,told) }
         }
     } catch {
         yoke.ProviderError.Failed { .. } => 1,
@@ -345,7 +346,7 @@ priv fn prepare(job: std.json.Value, binary: str) -> Option<(yoke.Session,store.
 }
 
 /// Rebuild the projection from the committed branch, keeping only runtime resources.
-priv fn jobs(mut session: yoke.Session, mut job: std.json.Value,manager: mcpclient.Manager,mut epoch: store.ProviderEpoch) -> u8
+priv fn jobs(mut session: yoke.Session, mut job: std.json.Value,manager: mcpclient.Manager,mut epoch: store.ProviderEpoch,told: std.sync.Shared<std.sync.Mutex<Vec<yoke.Message>>>) -> u8
     needs { Net,yoke.TurnNeeds,yoke.Model,mcpclient.Runtime,std.sys.Random,std.sys.Env,std.sys.Stdio } {
     while true {
         manager.set_policy(overrides(job.get("mcp") ?? .Null))
@@ -355,7 +356,7 @@ priv fn jobs(mut session: yoke.Session, mut job: std.json.Value,manager: mcpclie
         let model=session.provider.model.clone()
         let effort=(session.provider.effort ?? "").clone()
         Net.working(1)
-        let code=provide { Human(move mode,move handle,move provider,move model,move effort) } { execute(mut session,job,epoch) }
+        let code=provide { Human(move mode,move handle,move provider,move model,move effort,told.share()) } { execute(mut session,job,epoch) }
         Net.working(0)
         if code!=0 { emit(yoke.Obj.new().str("event","failed").done()) }
         job=std.json.Value.parse(read_line()) ?? return 0

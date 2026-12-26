@@ -46,6 +46,7 @@ priv struct Server {
     handles: Map<str,str> = Map.new()
     controls: Map<str,Control> = Map.new()
     live: Map<str,Vec<Trace>> = Map.new()
+    looks: Map<str,Look> = Map.new()
     mcp: Map<str,Vec<str>> = Map.new()
     menus: Map<i32,Menu> = Map.new()
     parked: Map<str,i32> = Map.new()

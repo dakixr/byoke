@@ -23,21 +23,38 @@ priv fn preview_message(m: yoke.Message,limit: u64) -> str {
         .str("toolCallID",yoke.first_chars(m.call_id,128)).bool("projected",m.projected!="").bool("truncated",shown!=text).done()
 }
 
-priv fn observe(provider: str,model: str,effort: str,kind: str,messages: Vec<yoke.Message>,tools: str,reply: yoke.Reply) needs { Net } {
+/// Previews of one request take at most this much, latest messages first.
+priv const PREVIEW_BYTES: u64 = 512_000
+priv const PREVIEW_COUNT: u64 = 500
+
+/// `told` holds the messages of the last request, and then of this one. The answer is how many are the same.
+priv fn unchanged(told: std.sync.Shared<std.sync.Mutex<Vec<yoke.Message>>>,messages: Vec<yoke.Message>) -> u64 {
+    Shared.with_mutex(told,{ mut last =>
+        let same: u64=0
+        while same<last.len() && same<messages.len() && last[same]==messages[same] { same+=1 }
+        last.truncate(same)
+        for i in same..messages.len() { last.push(messages[i].clone()) }
+        same
+    })
+}
+
+/// The daemon already knows the first `from` messages.
+priv fn observe(provider: str,model: str,effort: str,kind: str,messages: Vec<yoke.Message>,tools: str,reply: yoke.Reply,from: u64=0) needs { Net } {
     let u=reply.usage
     let o=yoke.Obj.new().str("event","observation").str("provider",provider).str("model",model).str("kind",kind)
         .raw("input","${u.input}").raw("output","${u.output}").raw("total","${u.total}").raw("cached","${u.cached}")
         .raw("reasoning","${u.reasoning}").raw("creation","${u.cache_creation}")
     if kind=="model_iteration" {
-        let hashes=messages.map({ m => message_digest(m) })
+        let hashes: Vec<str>=[]
+        for i in from..messages.len() { hashes.push(message_digest(messages[i])) }
         let settings: Vec<str>=[provider.clone(),model.clone(),effort.clone(),tools.clone()]
         let config=std.enc.hex_str(std.crypto.sha256(std.json.encode(settings)))
         let previews: Vec<str>=[]
         let used: u64=0
         let i=messages.len()
-        while i>0 && used<512000 && previews.len()<500 {
+        while i>from && used<PREVIEW_BYTES && previews.len()<PREVIEW_COUNT {
             i-=1
-            let line=preview_message(messages[i],std.num.min(64000,512000-used))
+            let line=preview_message(messages[i],std.num.min(64000,PREVIEW_BYTES-used))
             used+=line.len()
             previews.push(line)
         }
@@ -49,36 +66,97 @@ priv fn observe(provider: str,model: str,effort: str,kind: str,messages: Vec<yok
             let f=item.get_view("function") ?? continue
             names.push(field(f,"name"))
         }
-        o=o.str("config",config).raw("hashes",std.json.encode(hashes)).str("answer",message_digest(reply.message))
-            .raw("messages",yoke.json_list(previews)).raw("tools",std.json.encode(names))
+        o=o.str("config",config).raw("from","$from").raw("hashes",std.json.encode(hashes)).str("answer",message_digest(reply.message))
+            .raw("messages",std.json.encode(previews)).raw("tools",std.json.encode(names))
     }
     emit(o.done())
 }
 
-priv fn record_observation(mut db: store.Store,id: str,v: std.json.Value) needs { Needs } fails { store.Error } {
+/// The last request of a session. It stays in memory while a worker may add to it, because a long
+/// conversation makes it large, and goes to the database when that worker ends.
+priv struct Look {
+    config: str
+    /// Of the request's messages and then the answer, which the next request should begin with.
+    prefix: Vec<str>
+    /// JSON. The last one belongs to the last message of the request.
+    previews: Vec<str>
+    facts: str
+    ended: bool = false
+}
+
+priv fn Look.preview(l: Look) -> str { "${l.facts[0..l.facts.len()-1]},\"messages\":${yoke.json_list(l.previews)}}" }
+priv fn Look.saved(l: Look) -> str {
+    yoke.Obj.new().str("config",l.config).raw("prefix",std.json.encode(l.prefix)).raw("preview",l.preview()).done()
+}
+
+priv fn stored_look(mut db: store.Store,id: str) -> Look needs { Needs } fails { store.Error } {
+    let old=std.json.Value.parse(db.last_request(id)?) ?? .Null
+    Look {config:field(old,"config"),prefix:yoke.str_list(old,"prefix"),previews:[],facts:"{}"}
+}
+
+/// Writes the looks of ended workers, or all of them.
+priv fn save_looks(mut s: Server,mut db: store.Store,all: bool) needs { Needs } {
+    for id in s.looks.keys_view().to_vec() {
+        let l=s.looks.get_view(id) ?? continue
+        if !all && !l.ended { continue }
+        // A deleted session has no place for it, and nothing else depends on it.
+        db.replace_request(id,l.saved()) ?? ()
+        let _=s.looks.remove(id)
+    }
+}
+
+priv fn request_preview(s: Server,mut db: store.Store,id: str) -> str needs { Needs } fails { store.Error } {
+    if s.looks.get_view(id) is .Some(l) { return l.preview() }
+    let saved=std.json.Value.parse(db.last_request(id)?) ?? .Null
+    (saved.get("preview") ?? .Null).encode()
+}
+
+priv fn look_at(mut s: Server,mut db: store.Store,id: str,v: std.json.Value,cached: u64,input: u64) -> str needs { Needs } fails { store.Error } {
+    let old=s.looks.remove(id) ?? stored_look(mut db,id)?
+    let from=yoke.opt_u64(v,"from") ?? 0
+    let fresh=yoke.str_list(v,"hashes")
+    let expected=old.prefix.len()
+    // Without the answer, these are the messages of the request before.
+    let kept=std.num.min(from,expected.saturating_sub(1))
+    let common=kept
+    while common<expected && common-kept<fresh.len() && old.prefix[common]==fresh[common-kept] { common+=1 }
+    let status: str=if expected==0 { "initial" } else if old.config!=field(v,"config") { "configuration_changed" }
+        else if common==expected { "append_only" } else { "history_changed" }
+    let count=from+fresh.len()
+    let shown=yoke.str_list(v,"messages")
+    if shown.len()==fresh.len() && from>0 {
+        // Previews line up with the end of the messages. Drop what this request no longer has.
+        let had=old.previews
+        let gone=expected.saturating_sub(1).saturating_sub(from)
+        had.truncate(had.len().saturating_sub(gone))
+        had.append_move(shown)
+        shown=had
+    }
+    let first=shown.len()
+    let used: u64=0
+    while first>0 && shown.len()-first<PREVIEW_COUNT && used<PREVIEW_BYTES {
+        first-=1
+        used+=shown[first].len()
+    }
+    let prefix=old.prefix
+    prefix.truncate(kept)
+    prefix.append_move(fresh)
+    prefix.push(field(v,"answer"))
+    let facts=yoke.Obj.new().str("completedAt",store.now()).str("provider",field(v,"provider")).str("model",field(v,"model"))
+        .str("continuity",status).raw("commonMessages","$common").raw("totalMessages","$count")
+        .raw("cachedTokens","$cached").raw("inputTokens","$input").raw("tools",(v.get("tools") ?? .Null).encode()).done()
+    s.looks.insert(id.clone(),Look {config:field(v,"config"),prefix,previews:if first>0 { shown.slice(first,shown.len()) } else { shown },facts})
+    status
+}
+
+priv fn record_observation(mut s: Server,mut db: store.Store,id: str,v: std.json.Value) needs { Needs } fails { store.Error } {
     let kind=field(v,"kind")
     let u=yoke.Usage {input:yoke.opt_u64(v,"input") ?? 0,output:yoke.opt_u64(v,"output") ?? 0,
         cached:yoke.opt_u64(v,"cached") ?? 0,total:yoke.opt_u64(v,"total") ?? 0,
         reasoning:yoke.opt_u64(v,"reasoning") ?? 0,cache_creation:yoke.opt_u64(v,"creation") ?? 0}
     let reported=u.input!=0 || u.output!=0 || u.total!=0 || u.cached!=0 || u.reasoning!=0 || u.cache_creation!=0
     let details: Vec<(str,str)>=[("call_kind",kind.clone())]
-    if kind=="model_iteration" {
-        let previous=std.json.Value.parse(db.last_request(id)?) ?? .Null
-        let expected=yoke.str_list(previous,"prefix")
-        let hashes=yoke.str_list(v,"hashes")
-        let common: u64=0
-        while common<expected.len() && common<hashes.len() && expected[common]==hashes[common] { common+=1 }
-        let status=if expected.len()==0 { "initial" } else if field(previous,"config")!=field(v,"config") { "configuration_changed" }
-            else if common==expected.len() { "append_only" } else { "history_changed" }
-        details.push(("continuity",status.clone()))
-        let count=hashes.len()
-        hashes.push(field(v,"answer"))
-        let snapshot=yoke.Obj.new().str("completedAt",store.now()).str("provider",field(v,"provider")).str("model",field(v,"model"))
-            .str("continuity",status).raw("commonMessages","$common").raw("totalMessages","$count")
-            .raw("cachedTokens","${u.cached}").raw("inputTokens","${u.input}").raw("tools",(v.get("tools") ?? .Null).encode())
-            .raw("messages",(v.get("messages") ?? .Null).encode()).done()
-        db.replace_request(id,yoke.Obj.new().str("config",field(v,"config")).raw("prefix",std.json.encode(hashes)).raw("preview",snapshot).done())?
-    }
+    if kind=="model_iteration" { details.push(("continuity",look_at(mut s,mut db,id,v,u.cached,u.input)?)) }
     db.record_usage(store.UsageRecord {provider:field(v,"provider"),model:.Some(field(v,"model")),session_id:.Some(id.clone()),
         usage:if reported { .Some(u) } else { .None },details})?
 }

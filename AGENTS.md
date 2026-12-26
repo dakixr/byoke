@@ -94,6 +94,10 @@ python3 tests/cli/compare_ui.py slow 80x24 120x40    # same keys, screens side b
 python3 tests/cli/compare_markdown.py PYTHON_OF_YOKE build/uidemo
 ```
 
+`python3 tests/bench/scale.py build/byoke` shows how a turn, the daemon and memory hold up as a
+conversation grows and agents multiply. Run it before and after a change to the store, the
+daemon or the agent loop.
+
 `python3 tests/bench/bench.py YOKE BYOKE` compares speed and memory on
 scripted work. Close other heavy programs first.
 

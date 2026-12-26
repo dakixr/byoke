@@ -169,7 +169,11 @@ priv fn load_entries(mut db: bsqlite.Database, session: str) -> Vec<Entry> needs
 
 /// Loads a session and checks its tree and the hash of everything it stores.
 pub fn Store.load(mut s: Store, id: str) -> Session needs { std.sys.Fs } fails { Error } {
-    read(mut s.db, { mut db => load_session(mut db, id)? })?
+    let info = find_info(mut s.db, id)?
+    if s.recent.find(info) is .Some(tree) { return Session { info, tree } }
+    let session = read(mut s.db, { mut db => load_session(mut db, id)? })?
+    s.recent.keep(session.info, session.tree)
+    session
 }
 
 priv fn load_session(mut db: bsqlite.Database, id: str) -> Session needs { std.sys.Fs } fails { Error } {
@@ -241,6 +245,8 @@ priv fn save_tree(mut s: Store, mut session: Session, merge: bool,finished: Opti
     })?
     mark_saved(mut session.tree)
     session.info = info
+    // After a merge the other branch is only in the database.
+    if moved { s.recent.forget(id) } else { s.recent.keep(session.info, session.tree) }
     moved
 }
 

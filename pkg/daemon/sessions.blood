@@ -156,10 +156,7 @@ priv fn session_route(mut s: Server,mut db: store.Store,r: Request) -> Response 
             let a=std.json.Value.parse(yoke.Obj.new().str("task_id",arg).str("task",arg).done()) ?? return bad()
             return coordinate(mut s,mut db,id,name,a,field(b,"clientID"),false)?
         },
-        "GET request" => {
-            let saved=std.json.Value.parse(db.last_request(id)?) ?? .Null
-            return data((saved.get("preview") ?? .Null).encode())
-        },
+        "GET request" => return data(request_preview(s,mut db,id)?),
         "GET usage" => return data(db.usage_report(id)?),
         "GET task" => return if r.query.contains("view") { task_view(s,mut db,id,r)? } else { task_list(s,mut db,id)? },
         "POST task" => return coordinate(mut s,mut db,id,"delegate_task",b,field(b,"clientID"),false)?,

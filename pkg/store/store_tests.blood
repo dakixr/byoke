@@ -283,7 +283,10 @@ test "store: stored text is checked against its hash" {
         let _ = x.tree.append_message(user("exactly this"))?
         s.save(mut x)?
         let _ = run(mut s.db, "UPDATE blobs SET data = CAST(replace(CAST(data AS TEXT), 'exactly', 'roughly') AS BLOB)")?
-        assert (try s.load("s")) is .Err(.Corrupt(_)) && !check(s.path).ok()
+        // This store still has what it wrote. One that reads the file notices.
+        let other = Store.open("${dir.path()}/s.db")?
+        defer Store.close(move other)
+        assert (try other.load("s")) is .Err(.Corrupt(_)) && !check(s.path).ok()
     }
 }
 
@@ -323,4 +326,49 @@ test "instruction snapshots follow the branch and never appear in model history"
         let _ = tree.append(.Control,.None,"{\"byoke_provider_epoch\":{}}")?
         assert (try tree.provider_epoch()).is_err()
     }
+}
+
+test "store: a tree kept in memory never hides a change" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let one = Store.open("${dir.path()}/s.db")?
+        defer Store.close(move one)
+        let two = Store.open("${dir.path()}/s.db")?
+        defer Store.close(move two)
+        let x = one.create(NewSession { id: .Some("s") })?
+        let _ = x.tree.append_message(user("a"))?
+        one.save(mut x)?
+        // What a caller does to its copy stays there until it is saved.
+        let copy = one.load("s")?
+        let _ = copy.tree.append_message(assistant("not saved"))?
+        assert texts(one.load("s")?.tree)? == "a"
+        // Another connection adds to it, renames an entry and goes back.
+        let y = two.load("s")?
+        let id = y.tree.append_message(assistant("b"))?
+        two.save(mut y)?
+        assert texts(one.load("s")?.tree)? == "a|b"
+        y.tree.set_label(id, "here")?
+        two.save(mut y)?
+        assert one.load("s")?.tree.get(id) is .Some(e) && e.metadata.contains("here")
+        let _ = two.set_title("s", "Named")?
+        assert one.load("s")?.info.title == .Some("Named")
+        assert (try one.save(mut copy)) is .Err(.TreeConflict { .. })
+        one.save_branch(mut copy)?
+        assert texts(copy.tree)? == "a|not saved" && one.load("s")?.info.entry_count == 3 && texts(one.load("s")?.tree)? == "a|not saved"
+    }
+}
+
+priv fn sized(n: u64) -> SessionInfo { SessionInfo { id: "s$n", message_bytes: 10_000_000, tree_rev: 1 } }
+
+test "store: only so much is kept in memory" {
+    let c = Recent {}
+    for n in 0..3u64 { c.keep(sized(n), Tree.new()) }
+    assert c.find(sized(0)).is_some()
+    c.keep(sized(3), Tree.new())
+    // The one used longest ago went.
+    assert c.find(sized(1)).is_none() && c.find(sized(0)).is_some() && c.find(sized(3)).is_some() && c.bytes == 30_000_000
+    c.keep(SessionInfo { id: "huge", message_bytes: 20_000_000 }, Tree.new())
+    assert c.trees.len() == 3
+    assert c.find(SessionInfo { id: "s0", message_bytes: 10_000_000, tree_rev: 2 }).is_none() && c.bytes == 20_000_000
 }
