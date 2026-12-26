@@ -2,12 +2,9 @@ Package {
     name: "daemon"
     src: "."
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
-    ffi: Ffi {
-        symbols: ["yb_*", "getpid", "umask", "getrlimit", "setrlimit", "socketpair"]
-        linux: Link { c_sources: ["files.c", "process.c", "assets.c"], c_flags: ["-std=gnu11", "-Wall", "-Wextra"] }
-        macos: Link { c_sources: ["files.c", "process.c", "assets.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"] }
-    }
+    ffi: Ffi { symbols: ["getpid", "getppid", "umask", "getrlimit", "setrlimit", "socketpair", "access", "prctl", "_exit"] }
     deps: [
+        Dep { name: "launch", caps: [.Process], allow_ffi: true }
         Dep { name: "wire", caps: [.Net], allow_ffi: true }
         Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
         Dep { name: "bfd", caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio], allow_ffi: true }

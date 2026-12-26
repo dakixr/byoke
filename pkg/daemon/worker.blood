@@ -2,7 +2,7 @@
 namespace daemon
 
 /// Shareable HTTP GET layer for parallel tools and `web_research`.
-pub layer WebLive(verify: bool): yoke.WebTransport needs { std.os.Libc, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub layer WebLive(verify: bool): yoke.WebTransport needs { ossl.Library, launch.Raw, std.os.Libc, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     fn get_page(address: str, timeout_s: u64) -> yoke.WebPage fails { yoke.WebError } {
         provide { ossl.Live(verify) } { yoke.get_page(address, timeout_s)? }
     }
@@ -52,12 +52,14 @@ priv fn unpack(item: std.json.Value) -> yoke.Message fails { store.Error } {
     m
 }
 
-priv fn work(args: Vec<str>) -> u8 needs { Native, yoke.TurnNeeds, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.os.Libc } {
-    let link = open_link(args) ?? return 1
-    provide { Linked(move link) } { work_for_owner() }
+priv fn work(args: Vec<str>) -> u8 needs { Native, launch.Raw, ossl.Library, std.sys.ProcSys, std.sys.Threads, yoke.TurnNeeds, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.os.Libc } {
+    let (link,watch) = open_link(args) ?? return 1
+    let code = provide { Linked(move link) } { work_for_owner() }
+    stop_following(move watch)
+    code
 }
 
-priv fn work_for_owner() -> u8 needs { Owner, Native, yoke.TurnNeeds, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.os.Libc } {
+priv fn work_for_owner() -> u8 needs { Owner, Native, launch.Raw, ossl.Library, std.sys.ProcSys, yoke.TurnNeeds, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.os.Libc } {
     let job = std.json.Value.parse(read_line()) ?? return 1
     if field(job,"operation")=="mcp" {
         let result=provide { mcpclient.Live } { menu(job) }
@@ -233,7 +235,7 @@ priv fn execute(mut s: yoke.Session,job: std.json.Value,epoch: store.ProviderEpo
 }
 
 priv fn dispatch(mut session: yoke.Session, mut job: std.json.Value,manager: mcpclient.Manager,mut epoch: store.ProviderEpoch,told: std.sync.Shared<std.sync.Mutex<Vec<yoke.Message>>>) -> u8
-    needs { Owner, Native, yoke.TurnNeeds, mcpclient.Runtime, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+    needs { Owner, Native, std.os.Libc, yoke.TurnNeeds, mcpclient.Runtime, std.sys.Random, std.sys.Env, std.sys.Stdio } {
     let p = session.provider.clone()
     try {
         if p.name == "codex" {
@@ -276,13 +278,13 @@ priv fn provider_for(home: str,session: str,provider: str,model: str,effort: Opt
     })
 }
 
-priv fn prepare(job: std.json.Value, binary: str) -> Option<(yoke.Session,store.ProviderEpoch)> needs { Native, yoke.TurnNeeds, std.sys.Env } {
+priv fn prepare(job: std.json.Value, binary: str) -> Option<(yoke.Session,store.ProviderEpoch)> needs { Native, std.os.Libc, yoke.TurnNeeds, std.sys.Env } {
     let id = field(job,"id")
     let root = field(job,"root")
     let home = std.sys.Env.var("HOME") ?? return .None
     let files: Vec<str> = ["$home/.byoke/config.json"]
     let dirs: Vec<str> = []
-    if Native.project(root)!=0 {
+    if is_project(root) {
         files.push("$root/.yoke/config.json")
         dirs.push("$root/.yoke/skills")
     }
@@ -351,7 +353,7 @@ priv fn prepare(job: std.json.Value, binary: str) -> Option<(yoke.Session,store.
 
 /// Rebuild the projection from the committed branch, keeping only runtime resources.
 priv fn jobs(mut session: yoke.Session, mut job: std.json.Value,manager: mcpclient.Manager,mut epoch: store.ProviderEpoch,told: std.sync.Shared<std.sync.Mutex<Vec<yoke.Message>>>) -> u8
-    needs { Owner, Native, yoke.TurnNeeds,yoke.Model,mcpclient.Runtime,std.sys.Random,std.sys.Env,std.sys.Stdio } {
+    needs { Owner, Native, std.os.Libc, yoke.TurnNeeds,yoke.Model,mcpclient.Runtime,std.sys.Random,std.sys.Env,std.sys.Stdio } {
     while true {
         manager.set_policy(overrides(job.get("mcp") ?? .Null))
         let mode = field(job,"mode")

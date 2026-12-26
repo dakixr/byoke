@@ -3,18 +3,13 @@ Package {
     name: "ossl"
     src: "."
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
-    deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+    deps: [
+        Dep { name: "launch", caps: [.Process], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
     ffi: Ffi {
-        symbols: ["yoke_ossl_*"]
-        macos: Link {
-            c_sources: ["ossl.c"]
-            c_flags: ["-std=c11", "-Wall", "-Wextra"]
-            libs: ["ssl", "crypto"]
-        }
-        linux: Link {
-            c_sources: ["ossl.c"]
-            c_flags: ["-std=gnu11", "-Wall", "-Wextra"]
-            libs: ["ssl", "crypto"]
-        }
+        symbols: ["SSL_*", "TLS_*", "X509_*", "ERR_*", "BIO_*", "send", "recv", "yoke_ossl_*"]
+        macos: Link { libs: ["ssl", "crypto"] }
+        linux: Link { libs: ["ssl", "crypto"] }
     }
 }

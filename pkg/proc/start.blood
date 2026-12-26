@@ -1,0 +1,156 @@
+namespace proc
+
+priv bundle StartNeeds = { ChildNeeds, Memory, std.sys.Threads }
+
+/// The program's side of its streams, and ours.
+priv struct Streams { stdin: i32 = -1, stdout: i32 = -1, stderr: i32 = -1, input: i32 = -1, out: i32 = -1, errors: i32 = -1 }
+
+priv fn Streams.close_theirs(s: Streams) needs { launch.Raw } {
+    launch.close(s.stdin)
+    launch.close(s.stdout)
+    launch.close(s.stderr)
+}
+
+priv fn Streams.close_ours(s: Streams) needs { launch.Raw } {
+    // On a terminal, input and output share one descriptor.
+    if s.input != s.out { launch.close(s.input) }
+    launch.close(s.out)
+    launch.close(s.errors)
+}
+
+priv fn open_streams(mut s: Streams, tty: bool) needs { ChildNeeds, Terminal } fails { std.os.Errno } {
+    if tty {
+        open_terminal(mut s)?
+    } else {
+        let (stdin,input) = launch.open_pipe()?
+        s.stdin = stdin
+        s.input = input
+        let (out,stdout) = launch.open_pipe()?
+        s.out = out
+        s.stdout = stdout
+        let (errors,stderr) = launch.open_pipe()?
+        s.errors = errors
+        s.stderr = stderr
+        std.os.fcntl_nonblocking(errors,true)?
+    }
+    std.os.fcntl_nonblocking(s.input,true)?
+    std.os.fcntl_nonblocking(s.out,true)?
+}
+
+priv shareable extern service Terminal {
+    fn openpt(flags: i32) -> i32 fails { std.os.Errno } = "posix_openpt";
+    fn grant(fd: i32) -> i32 fails { std.os.Errno } = "grantpt";
+    fn unlock(fd: i32) -> i32 fails { std.os.Errno } = "unlockpt";
+    fn name(fd: i32) -> std.ffi.CStr = "ptsname";
+}
+
+priv fn open_terminal(mut s: Streams) needs { ChildNeeds, Terminal } fails { std.os.Errno } {
+    let flags = std.os.O_RDWR | (if std.os.linux() { 256 } else { 0x20000 })
+    s.out = launch.above_stdio(Terminal.openpt(flags)?)?
+    s.input = s.out
+    let _ = Terminal.grant(s.out)?
+    let _ = Terminal.unlock(s.out)?
+    let name = std.ffi.CStr.to_str(Terminal.name(s.out)) ?? fail std.os.Errno { code: std.os.EIO }
+    s.stdin = launch.above_stdio(std.os.Libc.open(name,flags,0)?)?
+    let copy = if std.os.linux() { 1030 } else { 67 }
+    s.stdout = std.os.Libc.fcntl(s.stdin,copy,3)?
+    s.stderr = std.os.Libc.fcntl(s.stdin,copy,3)?
+}
+
+@derive(Copy) priv struct Pipe { read: i32 = -1, write: i32 = -1 }
+
+priv fn open_pipe() -> Pipe needs { launch.Raw } fails { std.os.Errno } {
+    let (read,write) = launch.open_pipe()?
+    Pipe { read, write }
+}
+
+/// Starts the program and its thread.
+priv fn start(l: yoke.Launch, id: u64) -> Entry needs { StartNeeds, Terminal } fails { launch.Failure } {
+    let s = Streams {}
+    let guard = Pipe {}
+    let orders = Pipe {}
+    let news = Pipe {}
+    let started = now()
+    let pid = try {
+        guard = open_pipe()?
+        orders = open_pipe()?
+        news = open_pipe()?
+        std.os.fcntl_nonblocking(news.read,true)?
+        std.os.fcntl_nonblocking(news.write,true)?
+        open_streams(mut s,l.tty)?
+        launch.start(launch.Program { argv: l.argv.clone(), env: l.env.clone(), cwd: l.cwd.clone(), stdin: s.stdin, stdout: s.stdout, stderr: s.stderr, guard: guard.read })?
+    } catch {
+        std.os.Errno { code } => {
+            abandon(s,[guard,orders,news])
+            fail launch.Failure { code }
+        },
+        launch.Failure { code, in_cwd } => {
+            abandon(s,[guard,orders,news])
+            fail launch.Failure { code, in_cwd }
+        },
+    }
+    launch.close(guard.read)
+    s.close_theirs()
+    let deadline = if l.timeout_ms > 0 { std.u64.saturating_add(started,std.u64.saturating_mul(l.timeout_ms,MS)) } else { 0 }
+    let child = std.sync.Shared.new(Child { pid, tty: l.tty, started, deadline, state: std.sync.Mutex.new(State { input: s.input }),
+        done: std.sync.WaitFlag.new(), orders: orders.read, order: orders.write, news: news.read, bell: news.write })
+    let k = Keeper { child: child.share(), out: Source { fd: s.out }, errors: Source { fd: s.errors }, watch: launch.watch_exit(pid), hold: guard.write }
+    // Signals are for the threads that expect them.
+    let all = std.sys.SigSet { words: [0xffff_ffff_ffff_ffff; 16] }
+    let old = std.sys.SigSet { words: [0; 16] }
+    let set_mask = if std.os.linux() { 2 } else { 3 }
+    let _ = std.sys.ProcSys.sigmask(set_mask,mut all,mut old)
+    let made = std.sys.Thread.spawn<Keeper,u64>(move k,.{},{ move k => look_after(move k) })
+    let _ = std.sys.ProcSys.sigmask(set_mask,mut old,mut all)
+    if std.os.linux() { leave_out_of_dumps() }
+    match move made {
+        .Ok(thread) => Entry { id, child, thread },
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move e
+            let _ = std.sys.ProcSys.kill(-pid,SIGKILL)
+            // Without a thread it ends here, in the same way.
+            finish(move arg)
+            let _ = launch.wait(pid)
+            release_child(move child)
+            fail launch.Failure { code: std.os.EAGAIN }
+        },
+    }
+}
+
+priv shareable extern service Memory { fn madvise(at: u64, length: u64, advice: i32) -> i32 = "madvise"; }
+
+/// Blood reserves 16 GB of addresses for a thread, and Linux writes all of them to a crash dump. That takes
+/// seconds, in which the guards of a crashed program still wait. So the reservations stay out of dumps.
+priv fn leave_out_of_dumps() needs { std.os.Libc, Memory } {
+    let maps = std.bytes.Bytes.new()
+    std.os.read_file("/proc/self/maps",mut maps) ?? return
+    let text = maps.to_str() ?? return
+    let at: u64 = 0
+    while at < text.len() {
+        // Almost every line is about something else.
+        let mark = text.find_from(" ---p ",at) ?? break
+        let start = mark
+        while start > 0 && text.byte(start - 1) != 10 { start -= 1 }
+        let end = text.find_from("\n",mark) ?? text.len()
+        at = end
+        let line = text[start..end].clone()
+        // 7f0000000000-7f0400000000 ---p 00000000 00:00 0
+        let words = line.split(" ").filter({ w => w != "" })
+        if words.len() != 5 || words[1] != "---p" { continue }
+        let ends = words[0].split("-")
+        if ends.len() != 2 { continue }
+        let from = std.num.parse_u64_radix(ends[0],16) ?? continue
+        let to = std.num.parse_u64_radix(ends[1],16) ?? continue
+        // MADV_DONTDUMP
+        if to > from && to - from >= 1_073_741_824 { let _ = Memory.madvise(from,to - from,16) }
+    }
+}
+
+priv fn abandon(s: Streams, pipes: Vec<Pipe>) needs { launch.Raw } {
+    s.close_theirs()
+    s.close_ours()
+    for p in pipes {
+        launch.close(p.read)
+        launch.close(p.write)
+    }
+}

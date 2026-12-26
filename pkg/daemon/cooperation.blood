@@ -174,7 +174,7 @@ priv fn spawn_conversation(mut s: Server,mut db: store.Store,id: str,a: std.json
     if !["implementation","research","design","review","test","general"].any({ r => r==role }) { return bad() }
     let dir=yoke.opt_str(a,"directory") ?? source.workspace ?? ""
     let prompt=field(a,if owned { "task" } else { "prompt" })
-    if (owned && prompt.trim()=="") || prompt.len()>1_048_576 || Native.directory(dir)==0 { return bad() }
+    if (owned && prompt.trim()=="") || prompt.len()>1_048_576 || !is_folder(dir) { return bad() }
     let target=a.get("target") ?? .Null
     let provider=yoke.opt_str(target,"provider") ?? source.provider.clone() ?? "opencode-go"
     let model=yoke.opt_str(target,"model") ?? (if provider==(source.provider ?? "opencode-go") { source.model ?? default_model(provider) } else { default_model(provider) })

@@ -1,127 +1,190 @@
-/// `yoke.Processes` over `proc.c`, which owns the children, their threads and their output.
+/// `yoke.Processes` in this program: children that outlive the tool call that started them.
 namespace proc
 
-priv shareable extern service Sys {
-    fn launch(argv: [u8], env: [u8], cwd: [u8], tty: i32, timeout_ms: u64, mut error: i32, mut in_cwd: i32) -> u64 = "yoke_proc_launch";
-    fn register(h: u64, number: u64, meta: [u8]) = "yoke_proc_register";
-    fn lock() = "yoke_proc_lock";
-    fn unlock() = "yoke_proc_unlock";
-    fn slot(i: u64, mut number: u64, mut meta: [u8]) -> u64 = "yoke_proc_slot";
-    fn state(h: u64, mut out: [i64]) = "yoke_proc_state";
-    fn record(h: u64, after: u64, mut seq: u64, mut out: [u8]) -> i64 = "yoke_proc_record";
-    fn write(h: u64, data: [u8]) -> i64 = "yoke_proc_write";
-    fn interrupt(h: u64) = "yoke_proc_interrupt";
-    fn terminate(h: u64) -> i32 = "yoke_proc_terminate";
-    fn changes(h: u64) -> i32 = "yoke_proc_changes";
-    fn settle(h: u64) = "yoke_proc_settle";
-    fn release(h: u64) = "yoke_proc_release";
-    fn environment(mut out: [u8]) -> u64 = "yoke_proc_environment";
-    fn error_text(code: i32, mut out: [u8]) -> u64 = "yoke_proc_error_text";
+priv linear struct Entry { id: u64, child: std.sync.Shared<Child>, thread: std.sys.Thread<u64> }
+
+/// What observers see of a child.
+priv struct Watched { id: u64, number: u64, meta: str }
+
+priv struct Hub {
+    children: std.sync.Mutex<Vec<Entry>>
+    next: std.sync.Atomic<u64>
+    /// Observers hold this while they visit, so no child they see goes away. The threads never take it,
+    /// so an observer may wait for a child to end.
+    watched: std.sync.Mutex<Vec<Watched>>
 }
 
-/// The longest record: 4096 bytes and a held character, each byte growing to at most three.
-priv const RECORD_BYTES: u64 = 12_300
+priv fn os_error(code: i32) -> str needs { launch.Raw } { "[Errno $code] ${launch.error_text(code)}" }
 
-priv fn os_error(code: i32) -> str needs { Sys } {
-    let buf: Vec<u8> = Vec.filled<u8>(256, 0)
-    let n = Sys.error_text(code, mut buf)
-    "[Errno $code] ${std.text.from_utf8_lossy(buf.view_of()[0..n])}"
+priv fn plain(items: Vec<str>) fails { yoke.ProcessError } {
+    for s in items { if s.contains("\0") { fail yoke.ProcessError { message: "Process arguments must not contain NUL characters" } } }
 }
 
-priv fn strings(items: Vec<str>) -> std.bytes.Bytes fails { yoke.ProcessError } {
-    let out = std.bytes.Bytes.new()
-    for s in items {
-        if s.contains("\0") { fail yoke.ProcessError { message: "Process arguments must not contain NUL characters" } }
-        out.push_str(s)
-        out.push_byte(0)
-    }
-    out
+/// Lends one child. Handles are valid until `release`, so a missing one is a mistake of the caller.
+priv fn child_of(hub: std.sync.Shared<Hub>, id: u64) -> Option<std.sync.Shared<Child>> {
+    hub.with({ h => h.children.with({ mut all => {
+        for e in std.Vec.view_linear(all) { if e.id == id { return .Some(e.child.share()) } }
+        .None
+    } }) })
 }
 
-priv fn watch(ids: Vec<u64>, deadline: u64) needs { Sys, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+priv fn watch(news: Vec<i32>, deadline: u64) needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let poll = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poll) ?? () }
-    for id in ids {
-        let fd = std.os.from_raw(Sys.changes(id))
-        let added = try std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))
-        let _ = std.os.into_raw(move fd)
-        if added is .Err(e) { fail e.clone() }
-    }
+    for i in 0..news.len() { std.sys.Poll.register(mut poll, news[i], std.sys.Token { raw: i }, std.sys.Interest.of(.Readable))? }
     let events: Vec<std.sys.PollEvent> = []
     let _ = http.poll.wait_until(mut poll, mut events, .Some(deadline))?
 }
 
-pub layer Live: yoke.Processes needs { Sys, std.sys.Poll, std.sys.Clock } {
-    fn launch(l: yoke.Launch) -> u64 fails { yoke.ProcessError } {
-        let error: i32 = 0
-        let in_cwd: i32 = 0
-        let argv = strings(l.argv)?
-        let env = strings(l.env)?
-        let cwd = strings([l.cwd.clone()])?
-        let h = Sys.launch(argv.view_of(), env.view_of(), cwd.view_of(), if l.tty { 1 } else { 0 }, l.timeout_ms, mut error, mut in_cwd)
-        if h == 0 {
-            let what = if in_cwd != 0 { l.cwd.clone() } else { l.argv[0].clone() }
-            fail yoke.ProcessError { message: "${os_error(error)}: '$what'" }
+priv fn open_hub() -> std.sync.Shared<Hub> {
+    std.sync.Shared.new(Hub { children: std.sync.Mutex.new(std.Vec.new_linear<Entry>()), next: std.sync.Atomic.new(1), watched: std.sync.Mutex.new([]) })
+}
+
+priv fn close_hub(move hub: std.sync.Shared<Hub>) needs { ChildNeeds } {
+    std.sync.Shared.release_with(move hub) { move h => {
+        let Hub { children, watched, .. } = move h
+        let _ = std.sync.Mutex.into_inner(move watched)
+        std.Vec.drain_with(std.sync.Mutex.into_inner(move children)) { move e => release_entry(move e) }
+    } }
+}
+
+priv fn stop(c: Child) -> bool needs { std.os.Libc } {
+    c.state.with({ mut s => {
+        if !s.finished && !s.stop {
+            s.stop = true
+            ring(c.order)
         }
-        h
+    } })
+    while !c.done.wait_timeout(1000 * MS) {}
+    c.state.with({ mut s => !s.failed })
+}
+
+/// Under the lock, because the thread closes the input when the program ends.
+priv fn feed(s: State, data: [u8]) -> i64 needs { std.os.Libc } fails { std.os.Errno } {
+    if s.input < 0 { fail std.os.Errno { code: std.os.EBADF } }
+    std.os.Libc.write(s.input,data)?
+}
+
+priv fn release_entry(move e: Entry) needs { ChildNeeds } {
+    let Entry { child, thread, .. } = move e
+    let _ = child.with({ c => stop(c) })
+    let _ = std.sys.Thread.join(move thread)
+    release_child(move child)
+}
+
+/// `vars` is this program's environment. Tasks cannot read the live one.
+pub layer Live(move vars: Vec<(str, str)>): yoke.Processes
+    needs { StartNeeds, Terminal, std.sys.Process, std.sys.Poll, std.sys.Clock } {
+    let hub: std.sync.Shared<Hub> = open_hub()
+    defer close_hub(move hub)
+
+    fn launch(l: yoke.Launch) -> u64 fails { yoke.ProcessError } {
+        plain(l.argv)?
+        plain(l.env)?
+        plain([l.cwd.clone()])?
+        let id = hub.with({ h => h.next.fetch_add(1,.Relaxed) })
+        let entry = start(l,id) catch { e => {
+            let what = if e.in_cwd { l.cwd.clone() } else { l.argv[0].clone() }
+            fail yoke.ProcessError { message: "${os_error(e.code)}: '$what'" }
+        }}
+        let new: Option<Entry> = .Some(entry)
+        hub.with({ h => h.children.with({ mut all => { if std.mem.replace(mut new,.None) is .Some(e) { std.Vec.push_linear(mut all,move e) } } }) })
+        if move new is .Some(e) { release_entry(move e) }
+        id
     }
 
     fn register(id: u64, number: u64, command: str, cwd: str, call: str) {
         let meta = yoke.Obj.new().str("command",yoke.first_chars(command,4096)).str("cwd",cwd).str("call",call)
             .str("startedAt",std.time.format_rfc3339(std.sys.Clock.wall())).done()
-        Sys.register(id,number,meta)
+        hub.with({ h => h.watched.with({ mut w => w.push(Watched { id, number, meta: meta.clone() }) }) })
     }
     fn observe(visit: |u64,u64,str| -> ()) {
-        Sys.lock()
-        defer { Sys.unlock() }
-        let meta=Vec.filled<u8>(65536,0)
-        let number: u64 = 0
-        for i in 0..128 {
-            let h=Sys.slot(i,mut number,mut meta)
-            if h==0 { continue }
-            let n=meta.find_index({ b => b==0 }) ?? continue
-            visit(h,number,std.text.from_utf8_lossy(meta.view_of()[0..n]))
-        }
+        hub.with({ h => h.watched.with({ mut w => { for x in w { visit(x.id,x.number,x.meta) } } }) })
     }
 
     fn state(id: u64) -> yoke.ProcessState {
-        let v: Vec<i64> = Vec.filled<i64>(10, 0)
-        Sys.state(id, mut v)
-        yoke.ProcessState {
-            finished: v[0] != 0, exit_code: v[1], timed_out: v[2] != 0, failed: v[3] != 0, leader_exited: v[4] != 0,
-            elapsed_ns: v[5].to_u64(), latest: v[6].to_u64(), dropped: v[7].to_u64(), tty: v[8] != 0, pid:v[9].to_u64(),
-        }
+        let none = yoke.ProcessState { finished: true, exit_code: 0, timed_out: false, failed: true, leader_exited: true, tty: false, elapsed_ns: 0, latest: 0, dropped: 0 }
+        let child = child_of(hub,id) ?? return none
+        defer release_child(move child)
+        child.with({ c => c.state.with({ mut s => yoke.ProcessState {
+            finished: s.finished, exit_code: exit_code(s), timed_out: s.timed_out, failed: s.failed, leader_exited: s.exited,
+            tty: c.tty, pid: c.pid.to_u64(), elapsed_ns: (if s.finished { s.finished_at } else { now() }) - c.started,
+            latest: s.records.latest, dropped: s.records.dropped,
+        } }) })
     }
 
     fn output(id: u64, after: u64) -> Option<yoke.OutputChunk> {
-        let buf: Vec<u8> = Vec.filled<u8>(RECORD_BYTES, 0)
-        let seq: u64 = 0
-        let n = Sys.record(id, after, mut seq, mut buf)
-        if n < 0 { return .None }
-        .Some(yoke.OutputChunk { seq, text: std.text.from_utf8_lossy(buf.view_of()[0..n.to_u64()]) })
+        let child = child_of(hub,id)?
+        defer release_child(move child)
+        child.with({ c => c.state.with({ mut s => Records.after(s.records,after) }) })
     }
 
     fn write(id: u64, data: [u8]) -> u64 fails { yoke.ProcessError } {
         if data.len() == 0 { return 0 }
-        let n = Sys.write(id, data)
-        if n < 0 { fail yoke.ProcessError { message: os_error((-n).to_i32()) } }
-        n.to_u64()
+        let child = child_of(hub,id) ?? fail yoke.ProcessError { message: os_error(std.os.EBADF) }
+        defer release_child(move child)
+        // The program may have closed its end.
+        let quiet = std.sys.ignore_sigpipe_scoped() catch { e => fail yoke.ProcessError { message: os_error(e.code) } }
+        let done = child.with({ c => c.state.with({ mut s => try feed(s,data) }) })
+        std.sys.SigpipeGuard.restore(move quiet)
+        match done {
+            .Ok(n) => n.to_u64(),
+            .Err(e) => {
+                if e.code == std.os.EAGAIN || e.code == std.os.EINTR { return 0 }
+                fail yoke.ProcessError { message: os_error(e.code) }
+            },
+        }
     }
 
-    fn interrupt(id: u64) { Sys.interrupt(id) }
-    fn terminate(id: u64) -> bool { Sys.terminate(id) != 0 }
+    fn interrupt(id: u64) {
+        let child = child_of(hub,id) ?? return
+        defer release_child(move child)
+        child.with({ c => c.state.with({ mut s => { if !s.exited { let _ = std.sys.ProcSys.kill(-c.pid,SIGINT) } } }) })
+    }
+
+    fn terminate(id: u64) -> bool {
+        let child = child_of(hub,id) ?? return true
+        defer release_child(move child)
+        child.with({ c => stop(c) })
+    }
 
     fn wait(ids: Vec<u64>, deadline: u64) {
-        watch(ids, deadline) ?? ()
-        for id in ids { Sys.settle(id) }
+        let news: Vec<i32> = []
+        for id in ids {
+            let child = child_of(hub,id) ?? continue
+            news.push(child.with({ c => c.news }))
+            release_child(move child)
+        }
+        watch(news, deadline) ?? ()
+        for id in ids {
+            let child = child_of(hub,id) ?? continue
+            child.with({ c => c.state.with({ mut s => {
+                let buf: [u8; 8] = [0; 8]
+                while (std.os.Libc.read(c.news,mut buf) ?? 0) > 0 {}
+                s.told = false
+            } }) })
+            release_child(move child)
+        }
     }
 
-    fn release(id: u64) { Sys.release(id) }
+    fn release(id: u64) {
+        hub.with({ h => h.watched.with({ mut w => w.retain({ x => x.id != id }) }) })
+        if hub.with({ h => h.children.with({ mut all => take(mut all,id) }) }) is .Some(e) { release_entry(move e) }
+    }
 
-    fn environment() -> Vec<str> {
-        let none: Vec<u8> = []
-        let buf: Vec<u8> = Vec.filled<u8>(Sys.environment(mut none), 0)
-        let n = std.num.min(Sys.environment(mut buf), buf.len())
-        std.text.from_utf8_lossy(buf.view_of()[0..n]).split("\0").filter({ e => e.contains("=") })
+    fn environment() -> Vec<str> { vars.map({ v => "${v.0}=${v.1}" }) }
+}
+
+priv fn take(mut all: Vec<Entry>, id: u64) -> Option<Entry> {
+    let at = std.Vec.view_linear(all).find_index({ e => e.id == id })?
+    (try std.Vec.swap_remove(mut all,at)).ok()
+}
+
+priv fn exit_code(s: State) -> i64 {
+    if !s.reaped { return 0 }
+    match std.sys.wait_exit(s.status) {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => -number.to_i64(),
+        .Unknown => 0,
     }
 }

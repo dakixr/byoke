@@ -2,7 +2,7 @@ namespace fetch
 
 /// Prints the status of each URL, or why the request failed.
 pub fn main() fails { std.sys.IoError } {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, ossl.Live(true) } {
+    provide { std.sys.Host, std.os.Libc, launch.Raw, std.tasks.PoolTasks, http.DnsLookup, ossl.System(), ossl.Live(true) } {
         for url in std.os.args() {
             let line = try {
                 let s = http.HttpStream.open(http.ClientRequest.get(url), http.StreamConfig { allow_private_ips: true })?

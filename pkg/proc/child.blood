@@ -1,0 +1,245 @@
+/// One program and the thread that looks after it.
+///
+/// The thread sleeps until output arrives, the program exits, its time runs out or somebody asks it to
+/// stop. Everybody else reads the shared state and never touches the program's descriptors, except to
+/// write to its input.
+namespace proc
+
+priv const MS: u64 = 1_000_000
+priv const READ_BYTES: u64 = 4096
+priv const TERM_GRACE: u64 = 500 * MS
+priv const KILL_WAIT: u64 = 1000 * MS
+priv const FINAL_DRAIN: u64 = 900 * MS
+priv const SIGINT: i32 = 2
+priv const SIGKILL: i32 = 9
+priv const SIGTERM: i32 = 15
+
+priv struct State {
+    records: Records = Records {}
+    /// Its stdin, or the terminal. -1 once closed.
+    input: i32
+    /// The program itself exited. Until it is reaped, its number and its group cannot be reused.
+    exited: bool = false
+    reaped: bool = false
+    status: i32 = 0
+    stop: bool = false
+    timed_out: bool = false
+    finished: bool = false
+    failed: bool = false
+    finished_at: u64 = 0
+    /// The news descriptor is readable already.
+    told: bool = false
+}
+
+priv struct Child {
+    pid: i32
+    tty: bool
+    started: u64
+    /// 0 for none.
+    deadline: u64
+    state: std.sync.Mutex<State>
+    done: std.sync.WaitFlag
+    /// Wakes the thread.
+    orders: i32
+    order: i32
+    /// Readable when output arrived or the state changed.
+    news: i32
+    bell: i32
+}
+
+priv struct Source { fd: i32, decoder: Decoder = Decoder {} }
+
+/// What only the thread uses.
+priv struct Keeper {
+    child: std.sync.Shared<Child>
+    out: Source
+    errors: Source
+    /// Readable once the program exits. -1 where the system has no such thing.
+    watch: i32
+    /// The guard ends the program's group when this closes.
+    hold: i32
+    exited: bool = false
+}
+
+priv bundle ChildNeeds = { launch.Raw, std.os.Libc, std.sys.ProcSys }
+
+priv fn now() -> u64 { std.perf.now_ns() }
+priv fn pause(ms: i32) needs { std.os.Libc } { let _ = std.os.term_poll(-1,0,ms) }
+
+priv fn ring(fd: i32) needs { std.os.Libc } { let _ = std.os.Libc.write(fd,"x") ?? 0 }
+
+/// Tells whoever waits that there is something new.
+pub fn Child.tell(c: Child, mut s: State) needs { std.os.Libc } {
+    if s.told { return }
+    s.told = true
+    ring(c.bell)
+}
+
+priv fn keep(k: Keeper, move text: str) needs { std.os.Libc } {
+    if text == "" { return }
+    k.child.with({ c => c.state.with({ mut s => {
+        Records.add(mut s.records,text.clone())
+        c.tell(mut s)
+    } }) })
+}
+
+priv fn close_source(k: Keeper, mut s: Source) needs { ChildNeeds } {
+    if s.fd < 0 { return }
+    keep(k,Decoder.decode(mut s.decoder,[],true))
+    // On a terminal, input and output share one descriptor.
+    let fd = s.fd
+    k.child.with({ c => c.state.with({ mut st => {
+        if st.input == fd { st.input = -1 }
+        launch.close(fd)
+    } }) })
+    s.fd = -1
+}
+
+priv fn read_source(k: Keeper, mut s: Source) needs { ChildNeeds } {
+    let buf: [u8; 4096] = [0; 4096]
+    let n = std.os.Libc.read(s.fd,mut buf) catch { e => if e.code == std.os.EAGAIN || e.code == std.os.EINTR { return } else { -1 } }
+    if n > 0 { keep(k,Decoder.decode(mut s.decoder,buf[0..n.to_u64()],false)) } else { close_source(k,mut s) }
+}
+
+/// Only the thread asks, and only it reaps.
+priv fn check_exit(mut k: Keeper) needs { ChildNeeds } {
+    if k.exited { return }
+    let pid = k.child.with({ c => c.pid })
+    if !((try std.sys.peek_child_exit(pid)) is .Ok(.Some(_))) { return }
+    k.exited = true
+    launch.close(k.watch)
+    k.watch = -1
+    k.child.with({ c => c.state.with({ mut s => {
+        s.exited = true
+        c.tell(mut s)
+    } }) })
+}
+
+priv fn reap(mut k: Keeper) -> bool needs { ChildNeeds } {
+    let done = k.child.with({ c => c.state.with({ mut s => {
+        if !s.reaped {
+            let status = std.sys.SpawnStatus { value: 0 }
+            if (std.sys.ProcSys.wait(c.pid,mut status,1) ?? 0) == c.pid {
+                s.status = status.value
+                s.reaped = true
+                s.exited = true
+            }
+        }
+        s.reaped
+    } }) })
+    if done { k.exited = true }
+    done
+}
+
+/// Handles whatever is ready, waiting at most `limit` milliseconds. -1 is no limit.
+priv fn pump(mut k: Keeper, limit: i32, stopping: bool) needs { ChildNeeds } {
+    let batch = std.os.poll_batch(k.out.fd,std.os.POLLIN)
+    // A negative descriptor is left out.
+    batch.items[1] = std.os.PollFd { fd: k.errors.fd, events: std.os.POLLIN, revents: 0 }
+    batch.items[2] = std.os.PollFd { fd: if k.exited { -1 } else { k.watch }, events: std.os.POLLIN, revents: 0 }
+    batch.items[3] = std.os.PollFd { fd: if stopping { -1 } else { k.child.with({ c => c.orders }) }, events: std.os.POLLIN, revents: 0 }
+    let blind = !k.exited && k.watch < 0
+    let wait = if blind && (limit < 0 || limit > 50) { 50 } else { limit }
+    let ready = std.os.Libc.poll(mut batch,std.ffi.CNfds.from_u64(4),wait) ?? 0
+    if ready > 0 && batch.items[0].revents != 0 {
+        let s = std.mem.replace(mut k.out,Source { fd: -1 })
+        read_source(k,mut s)
+        k.out = move s
+    }
+    if ready > 0 && batch.items[1].revents != 0 {
+        let s = std.mem.replace(mut k.errors,Source { fd: -1 })
+        read_source(k,mut s)
+        k.errors = move s
+    }
+    if blind { check_exit(mut k) } else if ready > 0 && batch.items[2].revents != 0 {
+        check_exit(mut k)
+        // macOS may announce the exit just before the status can be read.
+        if !k.exited { pause(1) }
+    }
+}
+
+priv fn draining(k: Keeper) -> bool { k.out.fd >= 0 || k.errors.fd >= 0 }
+
+priv fn is_gone(group: i32) -> bool needs { std.sys.ProcSys } {
+    (try std.sys.ProcSys.send_signal(-group,0)) is .Err(e) && e.code == std.os.ESRCH
+}
+
+priv fn end_tree(mut k: Keeper) needs { ChildNeeds } {
+    let group = k.child.with({ c => c.pid })
+    let until = now() + TERM_GRACE
+    let _ = std.sys.ProcSys.kill(-group,SIGTERM)
+    while now() < until {
+        let _ = reap(mut k)
+        if is_gone(group) { break }
+        pump(mut k,10,true)
+        if !draining(k) { pause(5) }
+    }
+    if !is_gone(group) { let _ = std.sys.ProcSys.kill(-group,SIGKILL) }
+    until = now() + KILL_WAIT
+    while !reap(mut k) && now() < until {
+        pump(mut k,10,true)
+        if !draining(k) { pause(5) }
+    }
+    until = now() + FINAL_DRAIN
+    while draining(k) && now() < until { pump(mut k,20,true) }
+}
+
+/// The thread.
+priv fn look_after(move k: Keeper) -> u64 needs { ChildNeeds } {
+    let deadline = k.child.with({ c => c.deadline })
+    while true {
+        let stop = k.child.with({ c => c.state.with({ mut s => {
+            if !s.stop && deadline > 0 && now() >= deadline {
+                s.stop = true
+                s.timed_out = true
+            }
+            s.stop
+        } }) })
+        if stop {
+            end_tree(mut k)
+            break
+        }
+        if k.exited && !draining(k) { break }
+        let time = now()
+        let wait: i32 = if deadline == 0 { -1 } else if deadline <= time { 0 } else { std.num.min((deadline - time) / MS + 1,60000).to_i32() }
+        pump(mut k,wait,false)
+    }
+    finish(move k)
+    0
+}
+
+priv fn finish(move k: Keeper) needs { ChildNeeds } {
+    let out = std.mem.replace(mut k.out,Source { fd: -1 })
+    close_source(k,mut out)
+    let errors = std.mem.replace(mut k.errors,Source { fd: -1 })
+    close_source(k,mut errors)
+    launch.close(k.hold)
+    launch.close(k.watch)
+    let reaped = reap(mut k)
+    k.child.with({ c => {
+        c.state.with({ mut s => {
+            launch.close(s.input)
+            s.input = -1
+            s.failed = !reaped
+            s.finished_at = now()
+            s.finished = true
+            c.tell(mut s)
+        } })
+        c.done.notify_all()
+    } })
+    let Keeper { child, .. } = move k
+    release_child(move child)
+}
+
+/// The last owner closes the descriptors.
+priv fn release_child(move child: std.sync.Shared<Child>) needs { launch.Raw } {
+    std.sync.Shared.release_with(move child) { move c => {
+        let Child { state, done, orders, order, news, bell, .. } = move c
+        let _ = std.sync.Mutex.into_inner(move state)
+        std.sync.WaitFlag.close(move done)
+        launch.close(orders)
+        launch.close(order)
+        launch.close(news)
+        launch.close(bell)
+    } }
+}

@@ -18,6 +18,8 @@ diagnostics and additional capabilities.
 - Not ported, by decision: ACP, Python tool and provider plugins, the SDK, the
   `yoke-subagents` skill, `yoke-mcp`, and Windows.
 - Leave out Pydantic's boilerplate in validation errors. Keep the message.
+- There is no C. Declare what Blood's library lacks as an `extern service`, and keep it in one package.
+  Between `fork` and `exec` (`pkg/launch/raw.blood`) nothing may allocate, lock or format text.
 - Packages own their state and have a small public interface. Aim for files of
   at most 400 lines.
 
@@ -27,6 +29,7 @@ diagnostics and additional capabilities.
 | --- | --- | --- |
 | `pkg/ossl` | `ossl` | TLS over the system OpenSSL |
 | `pkg/agent` | `yoke` | Messages, tools, providers, agent loop |
+| `pkg/launch` | `launch` | Starting programs: session, streams, environment and guard |
 | `pkg/proc` | `proc` | Child processes behind the command tools, with their output |
 | `pkg/upstream` | `upstream` | Retry delays, error text and usage parsing shared by providers |
 | `pkg/codex` | `codex` | ChatGPT Codex: WebSocket transport, single OAuth sign-in, API key, hosted images |
@@ -44,6 +47,7 @@ diagnostics and additional capabilities.
 | `tools/attachprobe` | `attachprobe` | Terminal UI on any daemon, for tests |
 | `tools/uidemo` | `uidemo` | The terminal UI on a pretend daemon |
 | `tools/probe` | `probe` | Provider test program |
+| `tools/offline` | `offline` | Library that keeps tests/parity off the internet |
 | `tools/mcpprobe` | `mcpprobe` | MCP client test program |
 | `tools/storetest` | `storetest` | Storage test program |
 
@@ -67,7 +71,8 @@ assets and compare the shared contract with Python, including parameter
 constraints, messages and tool results. The default comparison remains strict.
 Add a scenario when you port a tool. Scenarios
 cannot reach the internet: `pages.py` holds the web pages they see, and host
-names lead to the local test server. This needs Linux and a C compiler. Use a
+names lead to the local test server. This needs Linux and `build/offline.so`
+(`scripts/build_linux.sh offline build/offline.so --emit cdylib`). Use a
 Yoke with markitdown 0.1.9 or newer; older versions convert some HTML differently.
 
 `python tests/parity/providers/run.py build/probe` does the same for the Codex

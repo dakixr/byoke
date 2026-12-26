@@ -17,7 +17,7 @@ priv fn network_error(e: http.ClientError) -> Error {
 }
 
 priv fn remote(mut s: Session, body: str, id: i64, ms: u64, token: std.tasks.CancelToken) -> std.json.Value
-    needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Error } {
+    needs { ossl.Library, launch.Raw, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Error } {
     let url = (yoke.opt_str(s.server.entry, "url") ?? "").trim()
     if url.is_empty() { fail problem("Missing MCP streamable-http url") }
     let req = headers(s, url, body, ms) ?? fail problem("Invalid MCP HTTP headers")

@@ -1,0 +1,124 @@
+/// An MCP server as a program: three streams, its last words, and a group that ends with this program.
+namespace mcpclient
+
+/// What starting and ending a server needs.
+priv bundle Sys = { ossl.Library, launch.Raw, std.sys.ProcSys, std.os.Libc }
+
+priv const TAIL_BYTES: u64 = 8192
+
+/// `pid` is 0 while nothing runs. The manager's lock guards the rest.
+priv struct Child {
+    pid: i32 = 0
+    /// A socket, because writing to a closed one fails without a signal.
+    input: i32 = -1
+    output: i32 = -1
+    errors: i32 = -1
+    /// Closing it ends whatever is left of the group.
+    hold: i32 = -1
+    /// The end of what it wrote to stderr.
+    tail: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn start(move argv: Vec<str>, move env: Vec<str>, move cwd: str) -> Child needs { Sys } fails { launch.Failure } {
+    let c = Child {}
+    let theirs: Vec<i32> = []
+    let pid = try {
+        let (stdin,input) = std.os.unix_pair()?
+        c.input = std.os.into_raw(move input)
+        theirs.push(launch.above_stdio(std.os.into_raw(move stdin))?)
+        let (output,stdout) = launch.open_pipe()?
+        c.output = output
+        theirs.push(stdout)
+        let (errors,stderr) = launch.open_pipe()?
+        c.errors = errors
+        theirs.push(stderr)
+        let (guard,hold) = launch.open_pipe()?
+        c.hold = hold
+        theirs.push(guard)
+        for fd in [c.input,output,errors] { std.os.fcntl_nonblocking(fd,true)? }
+        launch.start(launch.Program { argv, env, cwd, stdin: theirs[0], stdout, stderr, guard })?
+    } catch {
+        std.os.Errno { code } => {
+            for fd in theirs { launch.close(fd) }
+            c.drop()
+            fail launch.Failure { code }
+        },
+        launch.Failure { code, in_cwd } => {
+            for fd in theirs { launch.close(fd) }
+            c.drop()
+            fail launch.Failure { code, in_cwd }
+        },
+    }
+    for fd in theirs { launch.close(fd) }
+    c.pid = pid
+    c
+}
+
+pub fn Child.drop(c: Child) needs { Sys } { for fd in [c.input,c.output,c.errors,c.hold] { launch.close(fd) } }
+
+/// Takes what it wrote to stderr, so that it never waits for a reader.
+pub fn Child.drain(mut c: Child) needs { Sys } {
+    let buf = Vec.filled<u8>(4096,0)
+    for _i in 0..16 {
+        if c.errors < 0 { return }
+        let n = std.os.Libc.read(c.errors,mut buf) ?? -1
+        if n < 0 { return }
+        if n == 0 {
+            launch.close(c.errors)
+            c.errors = -1
+            return
+        }
+        c.tail.push_bytes(buf.view_of()[0..n.to_u64()])
+        if c.tail.len() > TAIL_BYTES { c.tail.consume(c.tail.len() - TAIL_BYTES) }
+    }
+}
+
+pub fn Child.last_words(mut c: Child) -> str needs { Sys } {
+    c.drain()
+    std.text.from_utf8_lossy(c.tail.view_of())
+}
+
+/// Bytes taken, 0 after a short wait when there is no room, or -1 for a server that is gone.
+pub fn Child.send(mut c: Child, data: [u8]) -> i64 needs { Sys } {
+    let fd = std.os.from_raw(c.input)
+    let sent = try std.os.send(fd,data)
+    let _ = std.os.into_raw(move fd)
+    match sent {
+        .Ok(n) => n.to_i64(),
+        .Err(e) => {
+            if e.code != std.os.EAGAIN && e.code != std.os.EINTR { return -1 }
+            c.drain()
+            let _ = std.os.term_poll(c.input,std.os.POLLOUT,5)
+            0
+        },
+    }
+}
+
+/// Bytes read, 0 when nothing came within `ms`, or -1 at the end.
+pub fn Child.read(mut c: Child, mut buf: Vec<u8>, ms: i32) -> i64 needs { Sys } {
+    let batch = std.os.poll_batch(c.output,std.os.POLLIN)
+    batch.items[1] = std.os.PollFd { fd: c.errors, events: std.os.POLLIN, revents: 0 }
+    let _ = std.os.Libc.poll(mut batch,std.ffi.CNfds.from_u64(2),ms) catch { e => return if e.code == std.os.EINTR { 0 } else { -1 } }
+    if batch.items[1].revents != 0 { c.drain() }
+    if batch.items[0].revents == 0 { return 0 }
+    let n = std.os.Libc.read(c.output,mut buf) catch { e => return if e.code == std.os.EAGAIN || e.code == std.os.EINTR { 0 } else { -1 } }
+    if n > 0 { n } else { -1 }
+}
+
+pub fn Child.close(mut c: Child) needs { Sys } {
+    if c.pid == 0 { return }
+    launch.close(c.input)
+    c.input = -1
+    // A cooperative server may still read a last cancellation.
+    let _ = std.os.term_poll(c.output,std.os.POLLIN,40)
+    let _ = std.sys.ProcSys.kill(-c.pid,15)
+    // It stays unreaped until its group is killed, so that the number cannot be reused.
+    for _i in 0..20 {
+        if (try std.sys.peek_child_exit(c.pid)) is .Ok(.Some(_)) { break }
+        let _ = std.os.term_poll(-1,0,10)
+    }
+    let _ = std.sys.ProcSys.kill(-c.pid,9)
+    let _ = launch.wait(c.pid)
+    c.drop()
+    c = Child {}
+}

@@ -2,7 +2,7 @@ namespace mcpprobe
 
 /// Takes an isolated workspace path and JSON operations as command-line arguments.
 pub fn main() fails { std.sys.IoError, mcpclient.Error, std.json.Bad } {
-    provide { std.os.Libc, mcpclient.Live, std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    provide { std.os.Libc, launch.Raw, std.sys.ProcSys, ossl.System(), mcpclient.Live, std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
         let args = std.os.args()
         if args.is_empty() { return }
         let w = yoke.Workspace { root: args[0].clone(), home: std.sys.Env.var("HOME") ?? "", shell: "/bin/sh" }

@@ -41,9 +41,9 @@ Worker control uses a private socket pair, where every message arrives whole.
 
 `hub.blood` owns every connection. All its I/O is nonblocking, over epoll or kqueue. Peers have serial
 numbers, because the system reuses descriptors. `listen.blood` starts and ends it, `spawn.blood` starts
-workers and `owner.blood` is the worker's side. The C that remains does no networking: `files.c` opens
-paths without following links, `process.c` holds what needs code between fork and exec or a thread of its
-own, and `assets.c` holds the web client, because Blood cannot embed files.
+workers and `owner.blood` is the worker's side. `places.blood` opens the paths of requests
+without following links, `open.blood` starts the browser, documents and the daemon itself, and the generated
+`assets.blood` holds the web client as text.
 
 HTTP headers are limited to
 16 KiB, JSON to 2 MiB, prompts to 1 MiB and attachments to 20 MiB in total.

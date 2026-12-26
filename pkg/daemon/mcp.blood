@@ -18,7 +18,7 @@ priv fn overrides(items: std.json.Value) -> Vec<mcpclient.Policy> {
 
 priv fn mcp_route(mut s: Server,mut db: store.Store,r: Request,id: str,name: str) -> Response needs { Needs } fails { store.Error } {
     let dir = if id=="" { r.query.lookup("directory") ?? s.home.clone() } else { db.info(id)?.workspace ?? "" }
-    if Native.directory(dir)==0 { return problem(400,"workspace_unavailable") }
+    if !is_folder(dir) { return problem(400,"workspace_unavailable") }
     let changes = s.mcp.lookup(id) ?? []
     let scope_name = yoke.opt_str(r.body,"scope") ?? "session"
     let edit = r.method=="PATCH" && name!=""

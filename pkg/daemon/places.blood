@@ -1,0 +1,96 @@
+/// Files that a request names. Each part of a path is opened from the folder before it, never through a
+/// link, so nothing can move between the check and the read.
+namespace daemon
+
+/// A folder this user can list. Only a folder has something at `.`.
+priv fn is_folder(path: str) -> bool needs { Native } {
+    if !path.starts_with("/") { return false }
+    provide { std.mem.Arena } { Native.access(std.ffi.CStr.from_str("$path/.") ?? return false,5)==0 }
+}
+
+/// Whether a folder may have a project's own settings. HOME may not, under any of its names.
+priv fn is_project(path: str) -> bool needs { Native,std.os.Libc,std.sys.Env } {
+    let home = std.os.stat_bytes(std.sys.Env.var("HOME") ?? return false) ?? return false
+    if !is_folder(path) { return false }
+    let st = std.os.stat_bytes(path) ?? return false
+    std.sys.stat_dev(st)!=std.sys.stat_dev(home) || std.sys.stat_ino(st)!=std.sys.stat_ino(home)
+}
+
+/// Opens the folder that holds the last part of `path`, and names that part.
+priv fn open_beneath(root: str,path: str) -> (std.os.DirFd,str) needs { std.os.Libc } fails { std.os.Errno } {
+    let refused = std.os.Errno {code:std.os.EACCES}
+    if !root.starts_with("/") || path.starts_with("/") || root.contains("\0") || path.contains("\0") { fail refused }
+    let parts = path.split("/").filter({ p => p!="" && p!="." })
+    if parts.contains("..") { fail refused }
+    let last = parts.pop() ?? "."
+    let folder = std.os.DirFd.open_dir_nofollow(root)?
+    for part in parts {
+        let next = try folder.open_dir_at_nofollow(part)
+        std.os.DirFd.close_quiet(move folder)
+        folder = match move next { .Ok(d) => d, .Err(e) => fail e }
+    }
+    (folder,last)
+}
+
+priv fn list_beneath(root: str,path: str) -> Vec<std.sys.DirEntry> needs { std.os.Libc } fails { std.os.Errno } {
+    let (parent,name) = open_beneath(root,path)?
+    defer std.os.DirFd.close_quiet(move parent)
+    let folder = parent.open_dir_at_nofollow(name)?
+    defer std.os.DirFd.close_quiet(move folder)
+    folder.list_dir()?.filter({ e => e.kind==.File || e.kind==.Dir })
+}
+
+/// The content of an ordinary file, if it has at most `limit` bytes.
+priv fn read_beneath(root: str,path: str,limit: u64) -> std.bytes.Bytes needs { std.os.Libc } fails { std.os.Errno } {
+    let (parent,name) = open_beneath(root,path)?
+    defer std.os.DirFd.close_quiet(move parent)
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow_for(std.os.linux(),std.os.host_cpu())
+    let file = parent.open_at_bytes(name,flags,0)?
+    defer std.os.close_quiet(move file)
+    let st = file.fstat()?
+    let size = std.sys.stat_size(st).to_u64()
+    if std.sys.stat_mode(st)&61440!=32768 || size>limit { fail std.os.Errno {code:std.os.EINVAL} }
+    let out = std.bytes.Bytes.with_capacity(size)
+    while out.len()<size { if out.read_from_fd_upto(file,size-out.len())?==0 { break } }
+    out
+}
+
+/// Writes an upload under its own name, never one from the request. Replacing it at once also avoids writing
+/// through a link that a command in the workspace made.
+priv fn materialize(base: str,id: str,data: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    if id.len()!=28 || !id.starts_with("upl_") { fail std.os.Errno {code:std.os.EINVAL} }
+    for i in 4..id.len() { let _ = nibble(id.byte(i)) ?? fail std.os.Errno {code:std.os.EINVAL} }
+    let root = std.os.DirFd.open_dir_nofollow(base)?
+    defer std.os.DirFd.close_quiet(move root)
+    root.mkdir_at_bytes("uploads",448) ?? ()
+    let folder = root.open_dir_at_nofollow("uploads")?
+    defer std.os.DirFd.close_quiet(move folder)
+    folder.unlink_at(".incoming",0) ?? ()
+    let file = folder.open_at_bytes(".incoming",std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL,384)?
+    let written = try std.os.write_all(file,data)
+    std.os.close_quiet(move file)
+    let moved = if written.is_ok() { try folder.rename_at_bytes(".incoming",folder,id) } else { written }
+    if moved is .Err(e) {
+        folder.unlink_at(".incoming",0) ?? ()
+        fail e
+    }
+}
+
+test "paths stay beneath their folder" {
+    provide { std.sys.Host,std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("places")?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$root/in/deep")?
+        std.sys.write_text("$root/in/deep/a.txt","hello")?
+        std.sys.write_text("$root/secret","no")?
+        std.sys.Fs.symlink("$root","$root/in/up")?
+        std.sys.Fs.symlink("$root/secret","$root/in/link")?
+        assert read_beneath("$root/in","deep//a.txt",5)?.to_str()?=="hello"
+        assert (try read_beneath("$root/in","deep/a.txt",4)).is_err()
+        for bad in ["../secret","up/secret","link","deep","","/etc/hosts"] { assert (try read_beneath("$root/in",bad,100)).is_err() }
+        assert list_beneath("$root/in","")?.map({ e => e.name.clone() })==["deep"]
+        assert list_beneath("$root/in","deep")?.len()==1
+        assert (try list_beneath("$root/in","up")).is_err()
+    }
+}

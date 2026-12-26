@@ -1,6 +1,6 @@
 namespace daemon
 
-priv fn files(s: Server,r: Request) -> Response needs { Net,Native } {
+priv fn files(s: Server,r: Request) -> Response needs { Net,std.os.Libc } {
     let dir = r.query.lookup("directory") ?? s.home.clone()
     let path = param(r,"path")
     if !dir.starts_with("/") || path.starts_with("/") || path.split("/").contains("..") || path.len()>4096 {
@@ -8,11 +8,9 @@ priv fn files(s: Server,r: Request) -> Response needs { Net,Native } {
     }
     if r.path=="fs/read" {
         if path=="" { return bad() }
-        let bytes = Vec.filled<u8>(8_388_608,0)
-        let n = Native.file(dir,path,mut bytes)
-        if n<0 { return problem(404,"path_not_found") }
-        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: sandbox\r\nContent-Disposition: attachment\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: $n\r\n\r\n"
-        if Net.send(r.fd,head,0)!=0 || Net.send(r.fd,bytes.view_of()[0..n.to_u64()],1)!=0 { Net.close(r.fd) }
+        let bytes = read_beneath(dir,path,8_388_608) ?? return problem(404,"path_not_found")
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: sandbox\r\nContent-Disposition: attachment\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: ${bytes.len()}\r\n\r\n"
+        if Net.send(r.fd,head,0)!=0 || Net.send(r.fd,bytes.view_of(),1)!=0 { Net.close(r.fd) }
         return Response {status:0}
     }
     let find = r.path=="fs/find"
@@ -21,21 +19,18 @@ priv fn files(s: Server,r: Request) -> Response needs { Net,Native } {
     let limit: u64 = if find { page_limit(r) } else { 2000 }
     let dirs: Vec<str> = [path]
     let entries: Vec<str> = []
-    let buf = Vec.filled<u8>(131072,0)
     let idx: u64 = 0
     while idx<dirs.len() && idx<256 && entries.len()<limit {
         let parent = dirs[idx].clone()
         idx+=1
-        let n = Native.list(dir,parent,mut buf)
-        if n<0 {
+        let listing = list_beneath(dir,parent) ?? {
             if idx==1 { return problem(404,"path_not_found") }
             continue
         }
-        let listing = std.text.from_utf8_lossy(buf.view_of()[0..n.to_u64()])
-        for row in listing.split("\0") {
-            if row.len()<2 || entries.len()>=limit { continue }
-            let folder = row.byte(0)==100
-            let name = row[1..row.len()].clone()
+        for entry in listing {
+            if entries.len()>=limit { break }
+            let folder = entry.kind==.Dir
+            let name = entry.name.clone()
             let relative = if parent=="" { name.clone() } else { "$parent/$name" }
             let kind = if folder { "directory" } else { "file" }
             if find {
@@ -55,7 +50,7 @@ priv const REPOS_MAX: u64 = 200
 /// moment to walk, so a worker does it and the listener goes on.
 priv fn start_listing(mut s: Server,r: Request) -> Response needs { Net,Native,std.sys.Clock } {
     let dir=param(r,"directory")
-    if !dir.starts_with("/") || Native.directory(dir)==0 { return problem(400,"workspace_unavailable") }
+    if !dir.starts_with("/") || !is_folder(dir) { return problem(400,"workspace_unavailable") }
     if s.menus.len()>=16 { return problem(503,"server_busy") }
     let fd=Net.spawn("")
     if fd<0 || Net.send(fd,"${yoke.Obj.new().str("operation","files").str("root",dir).done()}\n",0)!=0 {

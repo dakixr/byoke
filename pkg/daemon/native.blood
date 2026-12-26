@@ -1,6 +1,6 @@
 namespace daemon
 
-/// What Blood's library leaves out: a few system calls, and the C in `files.c`, `process.c` and `assets.c`.
+/// System calls that Blood's library leaves out.
 pub shareable extern service Native {
     priv fn getpid() -> i32 = "getpid";
     priv fn umask(mode: u32) -> u32 = "umask";
@@ -8,21 +8,11 @@ pub shareable extern service Native {
     priv fn setrlimit(kind: i32, limit: FileLimit) -> i32 fails { std.os.Errno } = "setrlimit";
     priv fn socketpair(family: i32, kind: i32, protocol: i32, mut pair: SocketPair) -> i32 fails { std.os.Errno } = "socketpair";
 
-    priv fn directory(path: [u8]) -> i32 = "yb_dir";
-    priv fn project(path: [u8]) -> i32 = "yb_project";
-    priv fn list(root: [u8], path: [u8], mut out: [u8]) -> i64 = "yb_list";
-    priv fn file(root: [u8], path: [u8], mut out: [u8]) -> i64 = "yb_file";
-    priv fn materialize(base: [u8], id: [u8], data: [u8]) -> i32 = "yb_materialize";
-
-    priv fn follow_parent(parent: i32) -> i32 = "yb_follow_parent";
-    priv fn autostart(program: [u8], env: [u8]) -> i32 = "yb_autostart";
-    priv fn browser(url: [u8]) -> i32 = "yb_browser";
-    priv fn document(path: [u8]) -> i32 = "yb_document";
-
-    priv fn asset(path: [u8]) -> i32 = "yb_asset";
-    priv fn asset_size(asset: i32) -> u64 = "yb_asset_size";
-    priv fn asset_type(asset: i32, mut out: [u8]) -> u64 = "yb_asset_type";
-    priv fn asset_read(asset: i32, from: u64, mut out: [u8]) -> u64 = "yb_asset_read";
+    priv fn access(path: std.ffi.CStr, mode: i32) -> i32 = "access";
+    priv fn getppid() -> i32 = "getppid";
+    priv fn _exit(code: i32) = "_exit";
+    @target(os = "linux")
+    priv fn prctl(option: i32, value: u64) -> i32 = "prctl";
 }
 
 @repr(C) @derive(Copy)

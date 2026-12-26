@@ -1,0 +1,12 @@
+/// `launch`: starts programs with a session, streams and environment of their own.
+Package {
+    name: "launch"
+    src: "."
+    caps: [.Process]
+    ffi: Ffi {
+        symbols: [
+            "fork", "setsid", "dup2", "close", "fcntl", "chdir", "execve", "read", "write", "kill", "signal", "sigprocmask", "getdtablesize",
+            "syscall", "_exit", "kqueue", "kevent64", "strerror", "pipe", "waitpid",
+        ]
+    }
+}

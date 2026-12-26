@@ -45,7 +45,7 @@ priv fn wake(mut s: Server,mut db: store.Store,id: str) needs { Needs } fails { 
     changed(s,mut db,id,input,"queued","promote")?
     queue_changed(s,mut db,id)?
     let info = db.info(id)?
-    if Native.directory(info.workspace ?? "")==0 {
+    if !is_folder(info.workspace ?? "") {
         let paused = db.block_input(id,input.id)?
         changed(s,mut db,id,paused,"promoted","workspace")?
         let _ = publish(s,mut db,id,"session.runtime.failed",yoke.Obj.new().str("inputID",input.id).str("error","Workspace unavailable").done())?

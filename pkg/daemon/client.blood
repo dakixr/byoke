@@ -71,18 +71,18 @@ pub fn Client.stream(c: Client,path: str,receive_event: |str,str| -> bool) needs
     }
 }
 
-priv fn detached() needs { Native,std.os.Libc,std.sys.Env } fails { Error } {
-    let env: str = ""
+priv fn detached() needs { launch.Raw,std.os.Libc,std.sys.Env } fails { Error } {
+    let env: Vec<str> = []
     for k in ["HOME","PATH","LANG","TMPDIR","TEMP","TMP","XDG_RUNTIME_DIR","BYOKE_DAEMON_PORT","HTTPS_PROXY","HTTP_PROXY","NO_PROXY","SSL_CERT_FILE","SSL_CERT_DIR",
         "YOKE_CODEX_API_KEY","YOKE_CODEX_BASE_URL","YOKE_CODEX_DOMAIN","YOKE_CODEX_MODEL","YOKE_CODEX_REASONING_EFFORT",
         "YOKE_CODEX_ORIGINATOR","YOKE_CODEX_TEXT_VERBOSITY","YOKE_CODEX_TIMEOUT_SECONDS","YOKE_CODEX_MAX_RETRIES",
         "OPENCODE_API_KEY","YOKE_OPENCODE_GO_BASE_URL","YOKE_OPENCODE_GO_MODEL_PREFIX","ZAI_API_KEY","YOKE_ZAI_BASE_URL"] {
-        if std.sys.Env.var(k) is .Some(v) { env.push("$k=$v\0") }
+        if std.sys.Env.var(k) is .Some(v) { env.push("$k=$v") }
     }
-    if Native.autostart(std.os.self_path() ?? fail .Unavailable,env)!=0 { fail .Unavailable }
+    start_daemon(env) ?? fail .Unavailable
 }
 
-pub fn connect(autostart: bool = true) -> Client needs { wire.User,Native,std.os.Libc,std.sys.Env,std.sys.Clock } fails { Error } {
+pub fn connect(autostart: bool = true) -> Client needs { wire.User,launch.Raw,std.os.Libc,std.sys.Env,std.sys.Clock } fails { Error } {
     let home = std.sys.Env.var("HOME") ?? fail .Unavailable
     let c = Client {socket:"$home/.byoke/daemon.sock"}
     let restarting = false

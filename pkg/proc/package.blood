@@ -4,18 +4,9 @@ Package {
     src: "."
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
+        Dep { name: "launch", caps: [.Process], allow_ffi: true }
         Dep { name: "yoke", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
-    ffi: Ffi {
-        symbols: ["yoke_proc_*"]
-        macos: Link {
-            c_sources: ["proc.c"]
-            c_flags: ["-std=c11", "-Wall", "-Wextra"]
-        }
-        linux: Link {
-            c_sources: ["proc.c"]
-            c_flags: ["-std=gnu11", "-Wall", "-Wextra", "-pthread"]
-        }
-    }
+    ffi: Ffi { symbols: ["posix_openpt", "grantpt", "unlockpt", "ptsname", "madvise"] }
 }

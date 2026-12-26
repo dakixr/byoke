@@ -1,0 +1,121 @@
+/// Starting programs. `start` forks and executes, because `posix_spawn` cannot start a guard, change the
+/// folder on every system or say which step failed.
+namespace launch
+
+/// Addresses are plain numbers here: the forked child must not touch any memory that Blood manages.
+pub shareable extern service Raw {
+    priv fn fork() -> i32 fails { std.os.Errno } = "fork";
+    priv fn setsid() -> i32 = "setsid";
+    priv fn dup2(from: i32, to: i32) -> i32 = "dup2";
+    priv fn close(fd: i32) -> i32 = "close";
+    priv fn fcntl(fd: i32, command: i32, ...value: i32) -> i32 fails { std.os.Errno } = "fcntl";
+    priv fn chdir(path: u64) -> i32 fails { std.os.Errno } = "chdir";
+    priv fn execve(path: u64, @ptr argv: [u64], @ptr envp: [u64]) -> i32 fails { std.os.Errno } = "execve";
+    priv fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read";
+    priv fn write(fd: i32, buf: [u8]) -> i64 = "write";
+    priv fn kill(pid: i32, signal: i32) -> i32 = "kill";
+    priv fn signal(signal: i32, handler: u64) -> u64 = "signal";
+    priv fn sigprocmask(how: i32, set: std.sys.SigSet, old: u64) -> i32 = "sigprocmask";
+    priv fn getdtablesize() -> i32 = "getdtablesize";
+    priv fn syscall(number: i64, a: i64, b: i64, c: i64) -> i64 = "syscall";
+    priv fn _exit(code: i32) = "_exit";
+    priv fn pipe(mut ends: std.sys.PipePair) -> i32 fails { std.os.Errno } = "pipe";
+    priv fn waitpid(pid: i32, mut status: std.sys.SpawnStatus, options: i32) -> i32 fails { std.os.Errno } = "waitpid";
+    priv fn strerror(code: i32) -> std.ffi.CStr = "strerror";
+    @target(os = "macos")
+    priv fn kqueue() -> i32 fails { std.os.Errno } = "kqueue";
+    @target(os = "macos")
+    priv fn kevent64(queue: i32, change: std.os.Kevent64, changes: i32, events: u64, count: i32, flags: u32, timeout: u64) -> i32 fails { std.os.Errno } = "kevent64";
+}
+
+priv const SIG_SETMASK_LINUX: i32 = 2
+priv const SIG_SETMASK_MAC: i32 = 3
+priv const SIGINT: i32 = 2
+priv const SIGKILL: i32 = 9
+
+/// The addresses of everything the child needs, made before the fork.
+priv struct Plan {
+    files: Vec<u64>
+    argv: Vec<u64>
+    envp: Vec<u64>
+    cwd: u64
+    stdin: i32
+    stdout: i32
+    stderr: i32
+    guard: i32
+    detached: bool
+}
+
+/// Runs between fork and exec, where another thread may have held any lock. So nothing here allocates:
+/// only system calls on numbers. Does not return.
+priv fn become(p: Plan, report: i32) needs { Raw } {
+    if Raw.setsid() < 0 { Raw._exit(126) }
+    if p.detached {
+        let second = Raw.fork() ?? -1
+        if second != 0 { Raw._exit(if second < 0 { 1 } else { 0 }) }
+    }
+    if p.guard >= 0 {
+        let guard = Raw.fork() ?? -1
+        if guard < 0 { Raw._exit(126) }
+        if guard == 0 { stand_guard(p.guard) }
+    }
+    let _ = Raw.dup2(p.stdin,0)
+    let _ = Raw.dup2(p.stdout,1)
+    let _ = Raw.dup2(p.stderr,2)
+    if report != 3 { let _ = Raw.dup2(report,3) }
+    let _ = Raw.fcntl(3,2,1) ?? 0
+    close_from(4)
+    // exec keeps ignored signals ignored. This program may ignore some: a shell starts background
+    // jobs without SIGINT, and Blood's signal watcher ignores what it watches on macOS.
+    for s in 1..65 { let _ = Raw.signal(s.to_i32(),0) }
+    let none = std.sys.SigSet { words: [0; 16] }
+    let _ = Raw.sigprocmask(set_mask(),none,0)
+    let reason: i32 = 0
+    let in_cwd: i32 = 0
+    let _: i32 = Raw.chdir(p.cwd) catch { e => {
+        reason = e.code
+        in_cwd = 1
+        0
+    }}
+    if in_cwd == 0 {
+        for file in p.files {
+            let _: i32 = Raw.execve(file,p.argv,p.envp) catch { e => {
+                if e.code != std.os.ENOENT && e.code != std.os.ENOTDIR && reason == 0 { reason = e.code }
+                0
+            }}
+        }
+        if reason == 0 { reason = std.os.ENOENT }
+    }
+    let why: [u8; 3] = [(reason & 255).to_u8(),(reason >> 8 & 255).to_u8(),in_cwd.to_u8()]
+    let _ = Raw.write(3,why)
+    Raw._exit(127)
+}
+
+/// Stays in the program's group, so that the group's number cannot be reused. Only this program keeps
+/// the other end open: a crash, a kill or an ordinary cleanup closes it, and that ends the group.
+priv fn stand_guard(fd: i32) needs { Raw } {
+    // An interactive command can catch an interrupt and keep running.
+    let held = std.sys.SigSet { words: [0; 16] }
+    held.words[0] = 1 << (SIGINT - 1).to_u64()
+    let _ = Raw.sigprocmask(set_mask(),held,0)
+    if Raw.dup2(fd,0) >= 0 {
+        close_from(1)
+        let byte: [u8; 1] = [0]
+        while true {
+            let n: i64 = Raw.read(0,mut byte) catch { e => if e.code == std.os.EINTR { 1 } else { 0 } }
+            if n <= 0 { break }
+        }
+    }
+    let _ = Raw.kill(0,SIGKILL)
+    Raw._exit(126)
+}
+
+priv fn set_mask() -> i32 { if std.os.linux() { SIG_SETMASK_LINUX } else { SIG_SETMASK_MAC } }
+
+priv fn close_from(first: i32) needs { Raw } {
+    // close_range(first, all of them, 0)
+    if std.os.linux() && Raw.syscall(436,first.to_i64(),4294967295,0) == 0 { return }
+    let size = Raw.getdtablesize()
+    let end = if size > 0 && size < 10240 { size } else { 10240 }
+    for fd in first..end { let _ = Raw.close(fd) }
+}

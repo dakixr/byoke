@@ -319,7 +319,7 @@ in that directory.
 
 ## Build
 
-You need Blood 0.0.23, Clang and OpenSSL 3 with its headers.
+You need Blood 0.0.23, Clang to link with, and OpenSSL 3.
 
 ```sh
 . scripts/env.sh          # macOS only: finds Homebrew's OpenSSL 3

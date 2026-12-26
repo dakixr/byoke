@@ -1,0 +1,147 @@
+/// What a program printed: decoded to UTF-8 as it arrives, and kept as numbered records.
+namespace proc
+
+priv const RETAINED_BYTES: u64 = 1_048_576
+
+/// Turns one stream into text. A character can arrive in two pieces.
+priv struct Decoder { held: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+/// `end` says that nothing follows, so a held piece is not a character after all.
+pub fn Decoder.decode(mut d: Decoder, data: [u8], end: bool) -> str {
+    let input = std.mem.replace(mut d.held,std.bytes.Bytes.new())
+    input.push_bytes(data)
+    let raw = input.view_of()
+    let out = std.bytes.Bytes.with_capacity(raw.len)
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < raw.len {
+        let step = character(raw,at)
+        if step.whole {
+            at += step.length
+            continue
+        }
+        out.push_bytes(raw[from..at])
+        if step.length == 0 && !end {
+            d.held.push_bytes(raw[at..raw.len])
+            return text(move out)
+        }
+        let stop = if step.length == 0 { raw.len } else { at + step.length }
+        for i in at..stop { push_legacy(mut out,raw[i]) }
+        at = stop
+        from = stop
+    }
+    out.push_bytes(raw[from..raw.len])
+    text(move out)
+}
+
+priv fn text(move b: std.bytes.Bytes) -> str { b.to_str() ?? "" }
+
+@derive(Copy) priv struct Step {
+    whole: bool
+    /// Of the character. Otherwise of the bytes that cannot start one, or 0 when it is cut short.
+    length: u64
+}
+
+priv fn character(b: [u8], at: u64) -> Step {
+    let c = b[at]
+    if c < 0x80 { return Step { whole: true, length: 1 } }
+    let length: u64 = if c >= 0xc2 && c <= 0xdf { 2 } else if c >= 0xe0 && c <= 0xef { 3 } else if c >= 0xf0 && c <= 0xf4 { 4 } else { 0 }
+    if length == 0 { return Step { whole: false, length: 1 } }
+    let low: u8 = if c == 0xe0 { 0xa0 } else if c == 0xf0 { 0x90 } else { 0x80 }
+    let high: u8 = if c == 0xed { 0x9f } else if c == 0xf4 { 0x8f } else { 0xbf }
+    for i in 1..length {
+        if at + i >= b.len { return Step { whole: false, length: 0 } }
+        let next = b[at + i]
+        if next < low || next > high { return Step { whole: false, length: i } }
+        low = 0x80
+        high = 0xbf
+    }
+    Step { whole: true, length }
+}
+
+/// Windows-1252 for the bytes 80 to 9f, and U+FFFD where it has nothing.
+priv const LEGACY: [u32; 32] = [
+    0x20ac, 0xfffd, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160, 0x2039, 0x0152, 0xfffd, 0x017d, 0xfffd,
+    0xfffd, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0xfffd, 0x017e, 0x0178,
+]
+
+/// The fallback for bytes that are not UTF-8.
+priv fn push_legacy(mut out: std.bytes.Bytes, c: u8) {
+    let u: u32 = if c >= 0x80 && c < 0xa0 { LEGACY[(c - 0x80).to_u64()] } else { c.to_u32() }
+    if u < 0x80 {
+        out.push_byte(u.to_u8())
+    } else if u < 0x800 {
+        out.push_byte((0xc0 | u >> 6).to_u8())
+        out.push_byte((0x80 | (u & 63)).to_u8())
+    } else {
+        out.push_byte((0xe0 | u >> 12).to_u8())
+        out.push_byte((0x80 | (u >> 6 & 63)).to_u8())
+        out.push_byte((0x80 | (u & 63)).to_u8())
+    }
+}
+
+/// The newest output, up to a limit. Numbers start at 1 and have no gaps.
+priv struct Records {
+    kept: std.VecDeque<str> = std.VecDeque.new()
+    bytes: u64 = 0
+    /// The number of the newest record, and of the newest one already dropped.
+    latest: u64 = 0
+    dropped: u64 = 0
+}
+
+pub fn Records.add(mut r: Records, move text: str) {
+    r.bytes += text.len()
+    r.latest += 1
+    r.kept.push_back(move text)
+    while r.bytes > RETAINED_BYTES {
+        let old = r.kept.pop_front() ?? break
+        r.bytes -= old.len()
+        r.dropped += 1
+    }
+}
+
+/// The first record that is newer than `seq`.
+pub fn Records.after(r: Records, seq: u64) -> Option<yoke.OutputChunk> {
+    let skip = if seq > r.dropped { seq - r.dropped } else { 0 }
+    let text = r.kept.get(skip)?
+    .Some(yoke.OutputChunk { seq: r.dropped + skip + 1, text: text.to_owned() })
+}
+
+priv fn decoded(pieces: Vec<Vec<u8>>) -> str {
+    let d = Decoder {}
+    let out: str = ""
+    for p in pieces { out.push(d.decode(p,false)) }
+    out.push(d.decode([],true))
+    out
+}
+
+test "characters may arrive in pieces" {
+    assert decoded([[0xe2],[0x82],[0xac,0x21]]) == "€!"
+    assert decoded([[0xf0,0x9f],[0x98,0x80]]) == "😀"
+    let d = Decoder {}
+    assert d.decode([0x61,0xc3],false) == "a"
+    assert d.decode([],true) == "Ã"
+}
+
+test "bytes that are not UTF-8 read as Windows-1252" {
+    assert decoded([[0x61,0xe9,0x62]]) == "aéb"
+    assert decoded([[0x80,0x93,0x81]]) == "€“\u{fffd}"
+    assert decoded([[0xe2,0x82,0x28]]) == "â‚("
+    // Overlong forms, surrogates and what lies past the last character.
+    assert decoded([[0xc0,0xaf]]) == "À¯"
+    assert decoded([[0xed,0xa0,0x80]]) == "í\u{a0}€"
+    assert decoded([[0xf4,0x90,0x80,0x80]]) == "ô\u{fffd}€€"
+}
+
+test "old output goes first and numbers stay" {
+    let r = Records {}
+    assert r.after(0).is_none()
+    let big: str = ""
+    for _i in 0..400_000 { big.push("x") }
+    for _i in 0..3 { r.add(big.clone()) }
+    r.add("last")
+    assert r.latest == 4 && r.dropped == 1
+    assert r.after(0) is .Some(c) && c.seq == 2
+    assert r.after(3) is .Some(c) && c.text == "last"
+    assert r.after(4).is_none() && r.after(99).is_none()
+}

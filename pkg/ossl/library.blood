@@ -1,0 +1,171 @@
+/// The parts of OpenSSL 3 that `ossl` calls, and the settings every session shares.
+namespace ossl
+
+/// Every `u64` but a length is a pointer that only OpenSSL looks into.
+priv shareable extern service Sys {
+    fn client_method() -> u64 = "TLS_client_method";
+    fn ctx_new(method: u64) -> u64 = "SSL_CTX_new";
+    fn ctx_free(ctx: u64) = "SSL_CTX_free";
+    fn ctx_ctrl(ctx: u64, command: i32, value: i64, extra: u64) -> i64 = "SSL_CTX_ctrl";
+    fn ctx_verify_paths(ctx: u64) -> i32 = "SSL_CTX_set_default_verify_paths";
+    fn ctx_verify(ctx: u64, mode: i32, callback: u64) = "SSL_CTX_set_verify";
+
+    fn new(ctx: u64) -> u64 = "SSL_new";
+    fn free(ssl: u64) = "SSL_free";
+    fn set_bio(ssl: u64, read: u64, write: u64) = "SSL_set_bio";
+    fn get_bio(ssl: u64) -> u64 = "SSL_get_rbio";
+    fn param(ssl: u64) -> u64 = "SSL_get0_param";
+    fn param_ip(param: u64, address: std.ffi.CStr) -> i32 = "X509_VERIFY_PARAM_set1_ip_asc";
+    fn set_host(ssl: u64, name: std.ffi.CStr) -> i32 = "SSL_set1_host";
+    fn ctrl_name(ssl: u64, command: i32, kind: i64, name: std.ffi.CStr) -> i64 = "SSL_ctrl";
+    fn set_alpn(ssl: u64, protocols: [u8]) -> i32 = "SSL_set_alpn_protos";
+    fn alpn(ssl: u64, mut name: u64, mut length: u32) = "SSL_get0_alpn_selected";
+    fn connect_state(ssl: u64) = "SSL_set_connect_state";
+    fn handshake(ssl: u64) -> i32 = "SSL_do_handshake";
+    fn is_ready(ssl: u64) -> i32 = "SSL_is_init_finished";
+    fn read(ssl: u64, mut buf: [u8], mut got: u64) -> i32 = "SSL_read_ex";
+    fn write(ssl: u64, data: [u8], mut put: u64) -> i32 = "SSL_write_ex";
+    fn shutdown(ssl: u64) -> i32 = "SSL_shutdown";
+    fn error(ssl: u64, result: i32) -> i32 = "SSL_get_error";
+    fn verify_result(ssl: u64) -> i64 = "SSL_get_verify_result";
+    fn verify_mode(ssl: u64) -> i32 = "SSL_get_verify_mode";
+    fn verify_text(code: i64) -> std.ffi.CStr = "X509_verify_cert_error_string";
+    fn server_name(ssl: u64, kind: i32) -> Option<std.ffi.CStr> = "SSL_get_servername";
+    fn last_error() -> u64 = "ERR_peek_last_error";
+    fn clear_errors() = "ERR_clear_error";
+    fn error_text(code: u64, mut out: [u8]) = "ERR_error_string_n";
+
+    fn method_index() -> i32 = "BIO_get_new_index";
+    fn method_new(kind: i32, name: std.ffi.CStr) -> u64 = "BIO_meth_new";
+    fn method_write(method: u64, f: std.ffi.CFn<fn(u64, u64, i32) -> i32>) -> i32 = "BIO_meth_set_write";
+    fn method_read(method: u64, f: std.ffi.CFn<fn(u64, u64, i32) -> i32>) -> i32 = "BIO_meth_set_read";
+    fn method_ctrl(method: u64, f: std.ffi.CFn<fn(u64, i32, i64, u64) -> i64>) -> i32 = "BIO_meth_set_ctrl";
+    fn bio_new(method: u64) -> u64 = "BIO_new";
+    fn bio_init(bio: u64, on: i32) = "BIO_set_init";
+    fn bio_set_data(bio: u64, data: u64) = "BIO_set_data";
+    fn bio_data(bio: u64) -> u64 = "BIO_get_data";
+    fn bio_set_flags(bio: u64, flags: i32) = "BIO_set_flags";
+    fn bio_clear_flags(bio: u64, flags: i32) = "BIO_clear_flags";
+    fn bio_test_flags(bio: u64, flags: i32) -> i32 = "BIO_test_flags";
+
+    fn send(fd: i32, from: u64, length: u64, flags: i32) -> i64 fails { std.os.Errno } = "send";
+    fn recv(fd: i32, to: u64, length: u64, flags: i32) -> i64 fails { std.os.Errno } = "recv";
+}
+
+/// Our own functions, as OpenSSL calls them.
+priv shareable extern service Callbacks {
+    @c_symbol("yoke_ossl_send") fn send() -> std.ffi.CFn<fn(u64, u64, i32) -> i32>;
+    @c_symbol("yoke_ossl_receive") fn receive() -> std.ffi.CFn<fn(u64, u64, i32) -> i32>;
+    @c_symbol("yoke_ossl_control") fn control() -> std.ffi.CFn<fn(u64, i32, i64, u64) -> i64>;
+}
+
+priv const RETRY_READ: i32 = 1 | 8
+priv const RETRY_WRITE: i32 = 2 | 8
+priv const RETRY_ANY: i32 = 15
+priv const AT_END: i32 = 2048
+
+/// OpenSSL's own socket type writes in a way that raises SIGPIPE when the server hangs up. This one does not.
+/// It keeps the reason of a failed call in the high half of its data, next to the descriptor.
+@c_fn("yoke_ossl_send") pub fn bio_send(bio: u64, from: u64, length: i32) -> i32 {
+    provide { Sys } {
+        Sys.bio_clear_flags(bio,RETRY_ANY)
+        let flags = if std.os.linux() { 16384 } else { 0 }
+        while true {
+            match try Sys.send(descriptor(bio),from,length.to_u64(),flags) {
+                .Ok(n) => return n.to_i32(),
+                .Err(e) => if e.code != std.os.EINTR { return failed(bio,e.code,RETRY_WRITE) },
+            }
+        }
+        -1
+    }
+}
+
+@c_fn("yoke_ossl_receive") pub fn bio_receive(bio: u64, to: u64, length: i32) -> i32 {
+    provide { Sys } {
+        Sys.bio_clear_flags(bio,RETRY_ANY)
+        while true {
+            match try Sys.recv(descriptor(bio),to,length.to_u64(),0) {
+                .Ok(n) => {
+                    if n == 0 { Sys.bio_set_flags(bio,AT_END) }
+                    return n.to_i32()
+                },
+                .Err(e) => if e.code != std.os.EINTR { return failed(bio,e.code,RETRY_READ) },
+            }
+        }
+        -1
+    }
+}
+
+@c_fn("yoke_ossl_control") pub fn bio_control(bio: u64, command: i32, _value: i64, _extra: u64) -> i64 {
+    provide { Sys } {
+        // Flushing has nothing to do, and 2 asks whether this is the end.
+        if command == 11 { return 1 }
+        if command == 2 && Sys.bio_test_flags(bio,AT_END) != 0 { return 1 }
+        0
+    }
+}
+
+priv fn descriptor(bio: u64) -> i32 needs { Sys } { (Sys.bio_data(bio) & 0x7fff_ffff).to_i32() }
+
+priv fn failed(bio: u64, code: i32, retry: i32) -> i32 needs { Sys } {
+    if code == std.os.EAGAIN { Sys.bio_set_flags(bio,retry) } else { Sys.bio_set_data(bio,descriptor(bio).to_u64() | code.to_u64() << 32) }
+    -1
+}
+
+/// The settings of all sessions in a program. Loading the system's certificates takes a while, so `main`
+/// provides this once and it loads them when somebody first needs them. They last as long as the program.
+pub shareable service Library {
+    /// An OpenSSL context, or 0 when it cannot be made.
+    fn context(verify: bool) -> u64;
+    /// The socket type.
+    fn method() -> u64;
+}
+
+priv struct Loaded { verified: u64 = 0, unverified: u64 = 0, method: u64 = 0 }
+
+pub layer System(): Library needs { Sys, Callbacks } {
+    let loaded: std.sync.Mutex<Loaded> = std.sync.Mutex.new(Loaded {})
+
+    fn context(verify: bool) -> u64 {
+        loaded.with({ mut l => {
+            if verify {
+                if l.verified == 0 { l.verified = make_context(true) }
+                l.verified
+            } else {
+                if l.unverified == 0 { l.unverified = make_context(false) }
+                l.unverified
+            }
+        } })
+    }
+    fn method() -> u64 {
+        loaded.with({ mut l => {
+            if l.method == 0 { l.method = make_method() }
+            l.method
+        } })
+    }
+}
+
+priv fn make_context(verify: bool) -> u64 needs { Sys } {
+    let ctx = Sys.ctx_new(Sys.client_method())
+    if ctx == 0 { return 0 }
+    // At least TLS 1.2.
+    let _ = Sys.ctx_ctrl(ctx,123,0x303,0)
+    // Partial writes, from a buffer that may move, and no buffers for idle sessions.
+    let _ = Sys.ctx_ctrl(ctx,33,1 | 2 | 16,0)
+    if verify && Sys.ctx_verify_paths(ctx) != 1 {
+        Sys.ctx_free(ctx)
+        return 0
+    }
+    Sys.ctx_verify(ctx,if verify { 1 } else { 0 },0)
+    ctx
+}
+
+priv fn make_method() -> u64 needs { Sys, Callbacks } {
+    // 1024 marks a type that is an end point.
+    let method = Sys.method_new(Sys.method_index() | 1024,c"yoke socket")
+    if method == 0 { return 0 }
+    let _ = Sys.method_write(method,Callbacks.send())
+    let _ = Sys.method_read(method,Callbacks.receive())
+    let _ = Sys.method_ctrl(method,Callbacks.control())
+    method
+}

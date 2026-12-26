@@ -1,0 +1,181 @@
+namespace launch
+
+pub struct Program {
+    /// A name without a slash is looked up in the PATH of `env`.
+    argv: Vec<str>
+    env: Vec<str>
+    cwd: str
+    stdin: i32 = 0
+    stdout: i32 = 1
+    stderr: i32 = 2
+    /// The reading end of a pipe. When the other end closes, everything in the program's group is killed.
+    guard: i32 = -1
+    /// The program outlives this one, and is not its child.
+    detached: bool = false
+}
+
+@derive(Show)
+pub struct Failure {
+    /// An `errno`.
+    code: i32
+    /// The working directory was at fault, not the program.
+    in_cwd: bool = false
+}
+
+pub fn Failure.text(f: Failure) -> str needs { Raw } { error_text(f.code) }
+
+/// What the system calls an `errno`.
+pub fn error_text(code: i32) -> str needs { Raw } { std.ffi.CStr.to_str(Raw.strerror(code)) ?? "Unknown error" }
+
+/// Starts a program as the leader of its own session, with the usual signals and no other descriptors.
+/// Returns once it runs. The answer is its process ID, or 0 for a detached one.
+/// Streams must be 0 to 2 in their own place, or above that.
+pub fn start(p: Program) -> i32 needs { Raw, std.os.Libc } fails { Failure } {
+    if p.argv.len() == 0 { fail Failure { code: std.os.EINVAL } }
+    provide { std.mem.Arena } {
+        let plan = Plan { files: addresses(candidates(p.argv[0],p.env))?, argv: addresses(p.argv)?, envp: addresses(p.env)?,
+            cwd: address(p.cwd)?, stdin: p.stdin, stdout: p.stdout, stderr: p.stderr, guard: p.guard, detached: p.detached }
+        // The list of files is not for `execve`, so it does not need its end marked.
+        let _ = plan.files.pop() ?? 0
+        let (hear,tell) = open_pipe() catch { e => fail Failure { code: e.code } }
+        let pid = Raw.fork() catch { e => {
+            close(hear)
+            close(tell)
+            fail Failure { code: e.code }
+        }}
+        if pid == 0 { become(plan,tell) }
+        close(tell)
+        defer close(hear)
+        if p.detached { let _ = wait(pid) }
+        let why: [u8; 3] = [0; 3]
+        while true {
+            let n = std.os.Libc.read(hear,mut why) catch { e => {
+                if e.code == std.os.EINTR { continue }
+                0
+            }}
+            if n == 3 {
+                if !p.detached { let _ = wait(pid) }
+                fail Failure { code: why[0].to_i32() + why[1].to_i32() * 256, in_cwd: why[2] != 0 }
+            }
+            break
+        }
+        if p.detached { 0 } else { pid }
+    }
+}
+
+/// Waits for a child to end, and answers its raw wait status.
+pub fn wait(pid: i32) -> i32 needs { Raw } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    while true {
+        let _ = Raw.waitpid(pid,mut status,0) catch { e => {
+            if e.code == std.os.EINTR { continue }
+            return -1
+        }}
+        break
+    }
+    status.value
+}
+
+/// A pipe whose ends are clear of the standard streams and close when a program starts.
+pub fn open_pipe() -> (i32,i32) needs { Raw } fails { std.os.Errno } {
+    let ends = std.sys.PipePair { read: -1, write: -1 }
+    let _ = Raw.pipe(mut ends)?
+    let read = above_stdio(ends.read) catch { e => {
+        close(ends.write)
+        fail e
+    }}
+    let write = above_stdio(ends.write) catch { e => {
+        close(read)
+        fail e
+    }}
+    (read,write)
+}
+
+/// Moves a descriptor clear of the standard streams.
+pub fn above_stdio(fd: i32) -> i32 needs { Raw } fails { std.os.Errno } {
+    defer close(fd)
+    Raw.fcntl(fd,if std.os.linux() { 1030 } else { 67 },3)?
+}
+
+pub fn close(fd: i32) needs { Raw } { if fd >= 0 { let _ = Raw.close(fd) } }
+
+/// A descriptor that turns readable once the process ends, or -1 where the system has none.
+pub fn watch_exit(pid: i32) -> i32 needs { Raw } {
+    // pidfd_open
+    if std.os.linux() { return above_stdio(Raw.syscall(434,pid.to_i64(),0,0).to_i32()) ?? -1 }
+    if std.os.target() is .MacOs {
+        let queue = above_stdio(Raw.kqueue() ?? return -1) ?? return -1
+        // EVFILT_PROC, EV_ADD, NOTE_EXIT
+        let change = std.os.Kevent64 { ident: pid.to_u64(), filter: -5, flags: 1, fflags: 0x8000_0000, udata: 0 }
+        if (try Raw.kevent64(queue,change,1,0,0,0,0)).is_ok() { return queue }
+        close(queue)
+    }
+    -1
+}
+
+priv fn address(s: str) -> u64 needs { std.mem.Arena } fails { Failure } {
+    let c = std.ffi.CStr.from_str(s) ?? fail Failure { code: std.os.EINVAL }
+    c.as_ptr()
+}
+
+/// Ends with a zero, as `execve` expects.
+priv fn addresses(items: Vec<str>) -> Vec<u64> needs { std.mem.Arena } fails { Failure } {
+    let out: Vec<u64> = Vec.with_capacity(items.len() + 1)
+    for s in items { out.push(address(s)?) }
+    out.push(0)
+    out
+}
+
+/// The files to try, in PATH order.
+priv fn candidates(program: str, env: Vec<str>) -> Vec<str> {
+    if program.contains("/") { return [program.clone()] }
+    let path: str = "/bin:/usr/bin"
+    for entry in env { if entry.starts_with("PATH=") { path = entry[5..entry.len()].clone() } }
+    path.split(":").map({ folder => if folder == "" { "./$program" } else { "$folder/$program" } })
+}
+
+test "programs are looked up in the PATH they get" {
+    assert candidates("ls",["PATH=/a::/b"]) == ["/a/ls","./ls","/b/ls"]
+    assert candidates("ls",[]) == ["/bin/ls","/usr/bin/ls"]
+    assert candidates("./ls",["PATH=/a"]) == ["./ls"]
+}
+
+test "a program gets its folder, environment and streams, and failures say what was wrong" {
+    provide { Raw, std.os.Libc } {
+        let (hear,tell) = open_pipe()?
+        let run = Program { argv: ["sh","-c","echo $$WORD $$(pwd); exit 3"], env: ["PATH=/bin:/usr/bin","WORD=hi"], cwd: "/", stdout: tell }
+        let pid = start(run)?
+        close(tell)
+        assert wait(pid) == 3 * 256
+        let buf = Vec.filled<u8>(64,0)
+        let n = std.os.Libc.read(hear,mut buf)?
+        close(hear)
+        assert std.text.from_utf8_lossy(buf.view_of()[0..n.to_u64()]) == "hi /\n"
+        run.cwd = "/no/such/folder"
+        let e = (try start(run)).err() ?? Failure { code: 0 }
+        assert e.in_cwd && e.code == std.os.ENOENT
+        run.cwd = "/"
+        run.argv = ["no-such-program"]
+        e = (try start(run)).err() ?? Failure { code: 0 }
+        assert !e.in_cwd && e.code == std.os.ENOENT && e.text() == "No such file or directory"
+        run.argv = ["/etc/hosts"]
+        run.detached = true
+        e = (try start(run)).err() ?? Failure { code: 0 }
+        assert e.code == std.os.EACCES
+    }
+}
+
+test "closing the guard ends the program's group" {
+    provide { Raw, std.os.Libc } {
+        let (guard,hold) = open_pipe()?
+        let pid = start(Program { argv: ["/bin/sh","-c","sleep 30 & sleep 30"], env: [], cwd: "/", guard })?
+        close(guard)
+        let watch = watch_exit(pid)
+        assert watch >= 0
+        assert std.os.term_poll(watch,std.os.POLLIN,200) == 0
+        close(hold)
+        assert std.os.term_poll(watch,std.os.POLLIN,3000) == 1
+        close(watch)
+        assert wait(pid) == 9
+    }
+}

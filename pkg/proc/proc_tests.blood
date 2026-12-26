@@ -1,0 +1,104 @@
+namespace proc
+
+priv fn sh(script: str, tty: bool = false, timeout_ms: u64 = 0) -> yoke.Launch {
+    yoke.Launch { argv: ["sh","-c",script.clone()], cwd: "/", env: ["PATH=/bin:/usr/bin"], tty, timeout_ms }
+}
+
+priv fn printed(id: u64) -> str needs { yoke.Processes } {
+    let out: str = ""
+    let seq: u64 = 0
+    while yoke.Processes.output(id,seq) is .Some(c) {
+        seq = c.seq
+        out.push(c.text)
+    }
+    out
+}
+
+/// Waits until `check` holds, as the tools do. False after five seconds.
+priv fn until(id: u64, check: |yoke.ProcessState| -> bool) -> bool needs { yoke.Processes } {
+    let end = std.perf.now_ns() + 5_000_000_000
+    while std.perf.now_ns() < end {
+        if check(yoke.Processes.state(id)) { return true }
+        yoke.Processes.wait([id],std.perf.now_ns() + 200_000_000)
+    }
+    false
+}
+
+test "a command's output, exit code and environment" {
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live, launch.Raw, std.sys.ProcSys, Live([("A","b")]) } {
+        let id = yoke.Processes.launch(sh("echo out; echo err >&2; exit 7"))?
+        assert until(id,{ s => s.finished })
+        let s = yoke.Processes.state(id)
+        assert s.exit_code == 7 && !s.failed && !s.timed_out && s.leader_exited
+        let text = printed(id)
+        assert text.contains("out\n") && text.contains("err\n")
+        yoke.Processes.release(id)
+        assert yoke.Processes.environment() == ["A=b"]
+        let e = (try yoke.Processes.launch(yoke.Launch { argv: ["nothing-here"], cwd: "/", env: [] })).err()
+        assert e is .Some(x) && x.message == "[Errno 2] No such file or directory: 'nothing-here'"
+        e = (try yoke.Processes.launch(yoke.Launch { argv: ["sh"], cwd: "/nowhere", env: [] })).err()
+        assert e is .Some(x) && x.message == "[Errno 2] No such file or directory: '/nowhere'"
+    }
+}
+
+test "input, interrupts and a program that closed its input" {
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live, launch.Raw, std.sys.ProcSys, Live([]) } {
+        let id = yoke.Processes.launch(sh("read a; echo got $$a; exec 0<&-; echo closed; sleep 20"))?
+        assert yoke.Processes.write(id,"hello\n")? == 6
+        assert until(id,{ _s => printed(id).contains("closed") })
+        assert printed(id) == "got hello\nclosed\n"
+        assert (try yoke.Processes.write(id,"more")).err() is .Some(e) && e.message == "[Errno 32] Broken pipe"
+        // An interrupt before `sleep` runs would only reach the shell, which waits for it.
+        pause(300)
+        yoke.Processes.interrupt(id)
+        assert until(id,{ s => s.finished })
+        assert yoke.Processes.state(id).exit_code == -2
+        yoke.Processes.release(id)
+    }
+}
+
+test "a time limit and termination end every descendant" {
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live, launch.Raw, std.sys.ProcSys, Live([]) } {
+        let id = yoke.Processes.launch(sh("sleep 20 & sleep 20",false,150))?
+        assert until(id,{ s => s.finished })
+        let s = yoke.Processes.state(id)
+        assert s.timed_out && s.exit_code == -15 && s.elapsed_ns < 2_000_000_000
+        yoke.Processes.release(id)
+        // One that ignores the polite signal.
+        id = yoke.Processes.launch(sh("trap '' TERM; echo ready; while :; do sleep 0.1; done"))?
+        assert until(id,{ s => s.latest > 0 })
+        assert yoke.Processes.terminate(id)
+        assert yoke.Processes.state(id).exit_code == -9
+        yoke.Processes.release(id)
+        // A descendant that holds the output open after the program itself is gone.
+        id = yoke.Processes.launch(sh("sleep 20 & echo bye"))?
+        assert until(id,{ s => s.leader_exited })
+        assert !yoke.Processes.state(id).finished
+        yoke.Processes.release(id)
+    }
+}
+
+test "a terminal" {
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live, launch.Raw, std.sys.ProcSys, Live([]) } {
+        let id = yoke.Processes.launch(sh("test -t 0 && test -t 1 && test -t 2 && echo yes; read a; echo $$a",true))?
+        assert yoke.Processes.write(id,"typed\r")? == 6
+        assert until(id,{ s => s.finished })
+        assert printed(id).contains("yes\r\n") && printed(id).ends_with("typed\r\n")
+        assert yoke.Processes.state(id).exit_code == 0 && yoke.Processes.state(id).tty
+        yoke.Processes.release(id)
+    }
+}
+
+test "observers may use the processes they see" {
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live, launch.Raw, std.sys.ProcSys, Live([]) } {
+        let id = yoke.Processes.launch(sh("echo hi"))?
+        yoke.Processes.register(id,4,"echo hi","/","call")
+        assert until(id,{ s => s.finished })
+        let seen: Vec<str> = []
+        yoke.Processes.observe({ h,number,meta => seen.push("$number ${yoke.Processes.state(h).finished} ${meta.contains("echo hi")}") })
+        assert seen == ["4 true true"]
+        yoke.Processes.release(id)
+        yoke.Processes.observe({ _h,_n,_m => seen.push("again") })
+        assert seen.len() == 1
+    }
+}

@@ -7,15 +7,15 @@ pub fn main() -> u8 {
         let off = std.text.ascii_lower_str(std.sys.Env.var("YOKE_DISABLE_TLS") ?? "")
         let verify = ["", "0", "false", "no", "off"].any({ v => v == off })
         provide {
-            walk.DarwinBulkSys, std.sys.FsSys, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
-            std.tasks.PoolTasks, http.DnsLookup, ossl.Live(verify), daemon.WebLive(verify), proc.Live, std.sys.ProcSys, daemon.Native, wire.User, Running(std.sys.Env.vars()),
+            walk.DarwinBulkSys, std.sys.FsSys, std.sys.ProcSys, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+            std.tasks.PoolTasks, std.sys.Threads.Live, launch.Raw, http.DnsLookup, ossl.System(), ossl.Live(verify), daemon.WebLive(verify), proc.Live(std.sys.Env.vars()), daemon.Native, wire.User, Running(std.sys.Env.vars()),
         } { start(std.os.args()) }
     }
 }
 
 /// Finds the daemon, and starts it if there is none.
 /// `vars` is this program's environment. Tasks cannot read the live one.
-priv layer Running(move vars: Vec<(str, str)>): attach.Discovery needs { wire.User, daemon.Native, std.os.Libc, std.sys.Clock } {
+priv layer Running(move vars: Vec<(str, str)>): attach.Discovery needs { wire.User, launch.Raw, daemon.Native, std.os.Libc, std.sys.Clock } {
     fn resolve(_previous: attach.Endpoint) -> attach.Endpoint {
         let env = std.sys.EnvMap.from(vars) ?? std.sys.EnvMap.empty()
         provide { std.sys.Env.Fixed(move env) } {
@@ -30,7 +30,7 @@ priv layer Running(move vars: Vec<(str, str)>): attach.Discovery needs { wire.Us
 priv bundle AppNeeds = {
     yoke.TurnNeeds, std.sys.Random, std.sys.FsSys, std.sys.Signals, std.sys.Stdio, std.sys.Env,
     std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
-    walk.DarwinBulkSys, std.sys.ProcSys, daemon.Native, attach.Socket, attach.Discovery,
+    walk.DarwinBulkSys, std.sys.ProcSys, std.sys.Threads, launch.Raw, ossl.Library, daemon.Native, attach.Socket, attach.Discovery,
 }
 
 fn start(args: Vec<str>) -> u8 needs { AppNeeds } {

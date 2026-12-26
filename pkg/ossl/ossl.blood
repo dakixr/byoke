@@ -5,22 +5,6 @@
 /// service: do not use it for requests that carry secrets.
 namespace ossl
 
-priv shareable extern service Sys {
-    fn open(fd: i32, name: [u8], h2: i32, verify: i32) -> u64 = "yoke_ossl_open";
-    fn handshake(h: u64) -> i64 = "yoke_ossl_handshake";
-    fn read(h: u64, mut buf: [u8]) -> i64 = "yoke_ossl_read";
-    fn write(h: u64, data: [u8]) -> i64 = "yoke_ossl_write";
-    fn fd(h: u64) -> i32 = "yoke_ossl_fd";
-    fn ready(h: u64) -> i32 = "yoke_ossl_ready";
-    fn alpn(h: u64) -> i32 = "yoke_ossl_alpn";
-    fn detail(h: u64, mut out: [u8]) -> u64 = "yoke_ossl_detail";
-    fn name(h: u64, mut out: [u8]) -> u64 = "yoke_ossl_name";
-    fn close(h: u64, close_fd: i32) = "yoke_ossl_close";
-}
-
-priv const WANT_READ: i64 = -1
-priv const WANT_WRITE: i64 = -2
-priv const TRUNCATED: i64 = -3
 priv const DEFAULT_HANDSHAKE_NS: u64 = 30_000_000_000
 
 priv fn tls_error(url: str, kind: http.TlsErrorKind, move detail: str) -> http.ClientError {
@@ -31,15 +15,8 @@ priv fn cancelled(url: str) -> http.ClientError {
     http.ClientError.Request { method: http.Method.Get, url: url.clone(), kind: http.RequestError.Cancelled }
 }
 
-priv fn session_text(h: u64, name: bool) -> str needs { Sys } {
-    let buf: Vec<u8> = Vec.filled<u8>(256, 0)
-    let n = if name { Sys.name(h, mut buf) } else { Sys.detail(h, mut buf) }
-    std.text.from_utf8_lossy(buf.view_of()[0..n])
-}
-
-priv fn session_error(h: u64, code: i64) -> http.ClientError needs { Sys } {
-    let detail = session_text(h, false)
-    let kind: http.TlsErrorKind = if code == TRUNCATED {
+priv fn session_error(move detail: str, truncated: bool) -> http.ClientError {
+    let kind: http.TlsErrorKind = if truncated {
         .Closed
     } else if detail.contains("hostname mismatch") || detail.contains("IP address mismatch") {
         .HostnameMismatch
@@ -55,12 +32,17 @@ priv fn session_error(h: u64, code: i64) -> http.ClientError needs { Sys } {
     tls_error("", kind, move detail)
 }
 
-/// Waits until the session's socket is ready. Returns `false` at the deadline.
-priv fn wait(h: u64, code: i64, deadline: Option<u64>) -> bool
+/// Waits until an unfinished step can go on. Returns `false` at the deadline.
+priv fn wait(h: u64, step: Step, deadline: Option<u64>) -> bool
     needs { Sys, std.sys.Poll, std.sys.Clock } fails { http.ClientError } {
+    let want = match step {
+        .Failed(detail) => fail session_error(detail.clone(), false),
+        .Truncated(detail) => fail session_error(detail.clone(), true),
+        .WantWrite => std.sys.Interest.of(.Writable),
+        _ => std.sys.Interest.of(.Readable),
+    }
     if std.tasks.scope_cancelled() { fail cancelled("") }
-    let fd = std.os.from_raw(Sys.fd(h))
-    let want: std.sys.Interest = std.sys.Interest.of(if code == WANT_WRITE { .Writable } else { .Readable })
+    let fd = std.os.from_raw(session_fd(h))
     let result = try wait_fd(fd, want, deadline)
     let _ = std.os.into_raw(move fd)
     match result {
@@ -88,25 +70,19 @@ priv fn deadline_after(timeout_ns: Option<u64>) -> Option<u64> needs { std.sys.C
 }
 
 priv fn start(raw: u64, config: http.TlsConnectConfig, verify: bool) -> u64
-    needs { Sys } fails { http.ClientError } {
+    needs { Sys, Library, std.os.Libc } fails { http.ClientError } {
     if std.tasks.scope_cancelled() { fail cancelled(config.server_name) }
     if raw > std.i32.MAX.to_u64() { fail tls_error(config.server_name, .Handshake, "bad descriptor") }
-    let name = std.bytes.of_str(config.server_name)
-    let h = Sys.open(raw.to_i32(), name.view_of(), if config.alpn_h2 { 1 } else { 0 }, if verify { 1 } else { 0 })
-    if h == 0 { fail tls_error(config.server_name, .Handshake, "OpenSSL could not start a session") }
-    h
+    open_session(raw.to_i32(), config.server_name, config.alpn_h2, verify) ?? fail tls_error(config.server_name, .Handshake, "OpenSSL could not start a session")
 }
 
 priv fn finish(h: u64, timeout_ns: Option<u64>) -> Option<http.TlsAlpn>
-    needs { Sys, std.sys.Poll, std.sys.Clock } fails { http.ClientError } {
+    needs { Sys, launch.Raw, std.sys.Poll, std.sys.Clock } fails { http.ClientError } {
     let deadline = deadline_after(timeout_ns)
     while true {
-        let r = Sys.handshake(h)
-        if r == 1 {
-            return .Some(match Sys.alpn(h) { 2 => .H2, 1 => .Http11, _ => .None })
-        }
-        if r != WANT_READ && r != WANT_WRITE { fail session_error(h, r) }
-        if !wait(h, r, deadline)? { return .None }
+        let step = step_handshake(h)
+        if step is .Done(_) { return .Some(session_alpn(h)) }
+        if !wait(h, step, deadline)? { return .None }
     }
     .None
 }
@@ -125,7 +101,7 @@ priv fn handle(cap: http.TlsMintCap, s: http.TlsStream) -> u64 fails { http.Clie
 }
 
 /// Provides `http.Tls` with OpenSSL. `verify: false` turns off certificate checks.
-pub layer Live(verify: bool): http.Tls needs { Sys, std.sys.Poll, std.sys.Clock } {
+pub layer Live(verify: bool): http.Tls needs { Sys, Library, launch.Raw, std.os.Libc, std.sys.Poll, std.sys.Clock } {
     let cap: http.TlsMintCap = http.TlsIssuer.next()
 
     fn connect(raw: u64, config: http.TlsConnectConfig) -> http.TlsOpened fails { http.ClientError } {
@@ -135,11 +111,11 @@ pub layer Live(verify: bool): http.Tls needs { Sys, std.sys.Poll, std.sys.Clock 
         match move done {
             .Ok(.Some(alpn)) => http.TlsOpened { stream: mint(cap, h), alpn },
             .Ok(.None) => {
-                Sys.close(h, 0)
+                close_session(h, false)
                 fail tls_error(config.server_name, .Handshake, "TLS handshake timed out")
             },
             .Err(e) => {
-                Sys.close(h, 0)
+                close_session(h, false)
                 fail e.clone()
             },
         }
@@ -155,47 +131,45 @@ pub layer Live(verify: bool): http.Tls needs { Sys, std.sys.Poll, std.sys.Clock 
 
     fn read_within(s: http.TlsStream, max_bytes: u64, timeout_ns: Option<u64>) -> Option<Vec<u8>> fails { http.ClientError } {
         let h = handle(cap, s)?
-        if Sys.ready(h) != 1 { fail tls_error("", .Protocol, "TLS handshake not completed") }
+        if Sys.is_ready(h) != 1 { fail tls_error("", .Protocol, "TLS handshake not completed") }
         if max_bytes == 0 { return .Some([]) }
         let deadline = deadline_after(timeout_ns)
         let buf: Vec<u8> = Vec.filled<u8>(std.num.min(max_bytes, 16_384), 0)
         while true {
-            let r = Sys.read(h, mut buf)
-            if r >= 0 {
-                buf.truncate(r.to_u64())
+            let step = step_read(h, mut buf)
+            if step is .Done(n) {
+                buf.truncate(n)
                 return .Some(buf)
             }
-            if r != WANT_READ && r != WANT_WRITE { fail session_error(h, r) }
-            if !wait(h, r, deadline)? { return .None }
+            if !wait(h, step, deadline)? { return .None }
         }
         .None
     }
 
     fn write_some_within(s: http.TlsStream, data: [u8], timeout_ns: Option<u64>) -> Option<u64> fails { http.ClientError } {
         let h = handle(cap, s)?
-        if Sys.ready(h) != 1 { fail tls_error("", .Protocol, "TLS handshake not completed") }
+        if Sys.is_ready(h) != 1 { fail tls_error("", .Protocol, "TLS handshake not completed") }
         if data.len() == 0 { return .Some(0) }
         let deadline = deadline_after(timeout_ns)
         while true {
-            let r = Sys.write(h, data)
-            if r > 0 { return .Some(r.to_u64()) }
-            if r != WANT_READ && r != WANT_WRITE { fail session_error(h, r) }
-            if !wait(h, r, deadline)? { return .None }
+            let step = step_write(h, data)
+            if step is .Done(n) { return .Some(n) }
+            if !wait(h, step, deadline)? { return .None }
         }
         .None
     }
 
     fn peer_info(s: http.TlsStream) -> http.TlsPeerInfo fails { http.ClientError } {
         let h = handle(cap, s)?
-        if Sys.ready(h) != 1 { fail tls_error("", .Protocol, "TLS handshake not completed") }
+        if Sys.is_ready(h) != 1 { fail tls_error("", .Protocol, "TLS handshake not completed") }
         http.TlsPeerInfo {
-            server_name: session_text(h, true),
-            alpn: match Sys.alpn(h) { 2 => .H2, 1 => .Http11, _ => .None },
+            server_name: session_name(h),
+            alpn: session_alpn(h),
         }
     }
 
     fn close(move s: http.TlsStream) {
         let .Some((lo, hi)) = http.TlsStream.unpack(cap, move s) else { return }
-        Sys.close((hi.to_u64() << 32) | lo.to_u64(), 1)
+        close_session((hi.to_u64() << 32) | lo.to_u64(), true)
     }
 }

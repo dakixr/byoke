@@ -1,0 +1,6 @@
+/// A library for tests/parity, preloaded into both programs.
+Package {
+    name: "offline"
+    caps: [.Net]
+    ffi: Ffi { symbols: ["getaddrinfo", "connect", "getenv", "malloc", "syscall"] }
+}

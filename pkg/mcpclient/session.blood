@@ -5,7 +5,7 @@ priv struct Session {
     root: str
     home: str
     environment: Map<str, str>
-    handle: u64 = 0
+    program: Child = Child {}
     pending: std.bytes.Bytes = std.bytes.Bytes.new()
     stderr: str = ""
     session_id: str = ""
@@ -17,18 +17,11 @@ priv struct Session {
     tools: Vec<std.json.Value> = []
 }
 
-priv fn read_stderr(handle: u64) -> str needs { Sys } {
-    let buf = Vec.filled<u8>(8192, 0)
-    let n = Sys.errors(handle, mut buf)
-    std.text.from_utf8_lossy(buf.view_of()[0..n])
-}
-
 priv fn disconnect(mut s: Session)
     needs { Sys, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
-    if s.handle != 0 {
-        s.stderr = read_stderr(s.handle)
-        Sys.close(s.handle)
-        s.handle = 0
+    if s.program.pid != 0 {
+        s.stderr = Child.last_words(mut s.program)
+        Child.close(mut s.program)
         s.pending.clear()
     }
     if !s.session_id.is_empty() {
@@ -53,7 +46,7 @@ priv fn rpc(mut s: Session, method: str, params: str, timeout: u64, token: std.t
     if !params.is_empty() { o = o.raw("params", params) }
     let body = o.done()
     let v = try {
-        if s.handle != 0 { exchange(mut s, body, method, id, timeout, token)? }
+        if s.program.pid != 0 { exchange(mut s, body, method, id, timeout, token)? }
         else { remote(mut s, body, id, timeout, token)? }
     } catch { e => {
         disconnect(mut s)
@@ -69,7 +62,7 @@ priv fn rpc(mut s: Session, method: str, params: str, timeout: u64, token: std.t
 
 priv fn initialize(mut s: Session, token: std.tasks.CancelToken)
     needs { Sys, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Error } {
-    if s.server.transport == "stdio" { s.handle = spawn(s)? }
+    if s.server.transport == "stdio" { s.program = spawn(s)? }
     let version = "2025-03-26"
     let params = yoke.Obj.new().str("protocolVersion", version)
         .raw("capabilities", r#"{"roots":{"listChanged":false}}"#)
@@ -79,8 +72,8 @@ priv fn initialize(mut s: Session, token: std.tasks.CancelToken)
     s.instructions = (yoke.opt_str(result, "instructions") ?? "").trim()
     s.version = yoke.opt_str(result, "protocolVersion") ?? ""
     let ready = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
-    if s.handle != 0 {
-        write_line(s.handle, ready, deadline(startup), "notifications/initialized")?
+    if s.program.pid != 0 {
+        write_line(mut s.program, ready, deadline(startup), "notifications/initialized")?
     } else {
         let timeout = s.server.timeout_ms
         let _ = remote(mut s, ready, 0, timeout, token)?
@@ -91,7 +84,7 @@ priv fn initialize(mut s: Session, token: std.tasks.CancelToken)
 priv fn discover(mut s: Session, token: std.tasks.CancelToken)
     needs { Sys, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { Error } {
     if token.is_cancelled() { fail problem("MCP request `tools/list` cancelled") }
-    if s.handle != 0 {
+    if s.program.pid != 0 {
         // Process list_changed sent between requests, including a notification
         // sharing the previous response's final read.
         let alive = try pump(mut s, 0, deadline(20), "tools/list", token)

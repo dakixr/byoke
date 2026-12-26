@@ -1,0 +1,34 @@
+namespace mcpclient
+
+priv fn inside(path: str, base: str) -> bool { path == base || path.starts_with("$base/") }
+
+/// Replaces `mcp.json` in `dir` at once, for this user only. Python Yoke's own folder is never touched, not
+/// even through a link, so the parent is resolved before anything is made.
+priv fn save_config(dir: str, home: str, body: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.NotFound } {
+    let refused = std.os.Errno { code: std.os.EACCES }
+    let real_home = std.sys.Fs.resolve(home)?
+    let legacy = "$real_home/.yoke"
+    let real_legacy = std.sys.Fs.resolve(legacy) ?? legacy.clone()
+    let parent = std.sys.Fs.resolve(std.path.parent(dir)?)?
+    if inside(parent,legacy) || inside(parent,real_legacy) || (parent == real_home && dir.ends_with("/.yoke")) { fail refused }
+    match try std.sys.Fs.create_dir_mode(dir,448) {
+        .Ok(_) => {},
+        .Err(e) => if !std.sys.Fs.exists(dir)? { fail e },
+    }
+    let folder = std.os.DirFd.open_dir_nofollow(dir)?
+    defer std.os.DirFd.close_quiet(move folder)
+    let target = std.sys.Fs.resolve(dir)?
+    if inside(target,legacy) || inside(target,real_legacy) { fail refused }
+    let name = ".mcp-${std.perf.now_ns()}.tmp"
+    let file = folder.open_at_bytes(name,std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL,384)?
+    let written = try {
+        std.os.write_all(file,body)?
+        let _ = std.os.Libc.fsync(file.borrow().raw_fd())?
+        folder.rename_at_bytes(name,folder,"mcp.json")?
+    }
+    std.os.close_quiet(move file)
+    if written is .Err(e) {
+        folder.unlink_at_bytes(name,0) ?? ()
+        fail e
+    }
+}

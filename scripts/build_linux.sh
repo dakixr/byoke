@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Cross-builds a Linux x86-64 binary on a Mac for CPUs without AVX2:
 #   YOKE_BUILD_HOST=my-mac scripts/build_linux.sh app.main build/byoke
+# Further options go to the compiler: scripts/build_linux.sh offline build/offline.so --emit cdylib
 # The Mac needs lld (YOKE_LLD) and a sysroot (YOKE_LINUX_SYSROOT) with glibc and OpenSSL 3.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -8,6 +9,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 export YOKE_LINUX_SYSROOT=${YOKE_LINUX_SYSROOT:-$HOME/.cache/byoke/sysroot}
 export YOKE_LLD=${YOKE_LLD:-$(ls /opt/homebrew/bin/ld.lld /usr/local/Cellar/llvm/*/bin/ld.lld 2>/dev/null | tail -1)}
 export BLOOD_CC=$PWD/scripts/linux-cc.sh BLOOD_CPU=generic
-mkdir -p build && blood build "$1" --target linux-x64 -o build/linux-out' _ "$1"
+entry=$1; shift
+mkdir -p build && blood build "$entry" "$@" --target linux-x64 -o build/linux-out' _ "$1" "${@:3}"
 mkdir -p "$(dirname "$root/$2")"
 scp -q "$YOKE_BUILD_HOST:${YOKE_BUILD_DIR:-.cache/byoke/src}/build/linux-out" "$root/$2"

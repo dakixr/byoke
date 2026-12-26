@@ -33,7 +33,7 @@ priv fn initial_queue() -> std.sync.Mutex<Vec<yoke.Message>> {
 
 test "steering, externally registered tools and a cancelled next turn" {
     provide { std.sys.Host } {
-        provide { std.os.Libc, std.sys.FsSys, std.tasks.PoolTasks, http.DnsLookup, ossl.Live(true), daemon.WebLive(true), proc.Live, Script, Queue } {
+        provide { std.os.Libc, std.sys.FsSys, std.tasks.PoolTasks, std.sys.Threads.Live, launch.Raw, std.sys.ProcSys, http.DnsLookup, ossl.System(), ossl.Live(true), daemon.WebLive(true), proc.Live([]), Script, Queue } {
             let s = yoke.Session {
                 provider: yoke.Provider { name: "test", base_url: "", api_key: "", model: "test", effort: .None,
                     max_tokens: 100, session_id: "one", max_retries: 0 },
@@ -74,7 +74,7 @@ priv layer BlockSecret: yoke.Extensions {
 
 test "parallel tool batches enforce Extensions.blocked on every call" {
     provide { std.sys.Host } {
-        provide { std.os.Libc, std.sys.MemFs, std.tasks.PoolTasks, http.DnsLookup, ossl.Live(true), daemon.WebLive(true), proc.Live, BatchScript, BlockSecret } {
+        provide { std.os.Libc, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Threads.Live, launch.Raw, std.sys.ProcSys, http.DnsLookup, ossl.System(), ossl.Live(true), daemon.WebLive(true), proc.Live([]), BatchScript, BlockSecret } {
             std.sys.Fs.make_dir_all("/w")?
             std.sys.write_text("/w/allowed.txt", "hello")?
             std.sys.write_text("/w/blocked.txt", "secret")?

@@ -48,11 +48,11 @@ priv fn session_budget(home: str, info: store.SessionInfo) -> yoke.Budget needs 
     yoke.budget(std.num.max(1, info.context_window ?? 400000))
 }
 
-priv fn catalog_models(home: str,dir: str,r: Request) -> Response needs { Native,std.sys.Env,std.sys.Fs } {
+priv fn catalog_models(home: str,dir: str,r: Request) -> Response needs { Native,std.os.Libc,std.sys.Env,std.sys.Fs } {
     let list: Vec<str> = []
     let selection: str = "null"
     let files: Vec<str> = ["$home/.byoke/config.json"]
-    if Native.project(dir)!=0 { files.push("$dir/.yoke/config.json") }
+    if is_project(dir) { files.push("$dir/.yoke/config.json") }
     let config=yoke.load_config(files) ?? yoke.Config.default()
     let endpoints: Vec<(str,str)> = [("codex","YOKE_CODEX_API_KEY"),("opencode-go","OPENCODE_API_KEY"),("zai","ZAI_API_KEY")]
     if gateways(home) is .Object {keys,values} {
@@ -97,9 +97,9 @@ priv fn catalog_models(home: str,dir: str,r: Request) -> Response needs { Native
     Response {body:out.done()}
 }
 
-priv fn skills_at(home: str,dir: str) -> Vec<yoke.Skill> needs { std.sys.Fs, Native } {
+priv fn skills_at(home: str,dir: str) -> Vec<yoke.Skill> needs { std.sys.Fs, std.sys.Env, std.os.Libc, Native } {
     let dirs: Vec<str> = []
-    if dir!="" && Native.project(dir)!=0 { dirs.push("$dir/.yoke/skills") }
+    if dir!="" && is_project(dir) { dirs.push("$dir/.yoke/skills") }
     dirs.push("$home/.byoke/skills")
     let (skills,_) = yoke.find_skills(dirs)
     skills
@@ -161,7 +161,7 @@ priv fn tools(mut s: Server,mut db: store.Store,r: Request,id: str) -> Response 
     let dir = r.query.lookup("directory") ?? s.home.clone()
     if id!="" { dir=db.info(id)?.workspace ?? "" }
     let files: Vec<str> = ["${s.home}/.byoke/config.json"]
-    if Native.project(dir)!=0 { files.push("$dir/.yoke/config.json") }
+    if is_project(dir) { files.push("$dir/.yoke/config.json") }
     let config = yoke.load_config(files) ?? return bad()
     let policy = s.policies.lookup(id) ?? Map.new()
     if r.method=="PATCH" {

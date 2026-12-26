@@ -27,7 +27,8 @@ PY
 # No scenario may reach the internet: host names lead to the test server's TLS port.
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=test -keyout "$out/key" -out "$out/crt" 2>/dev/null
 cat "$out/key" "$out/crt" >"$out/pem"
-cc -shared -fPIC -o "$out/offline.so" "$here/offline.c" -ldl
+offline=$here/../../build/offline.so
+[ -f "$offline" ] || { echo "Build it first: scripts/build_linux.sh offline build/offline.so --emit cdylib" >&2; exit 2; }
 PYTHONDONTWRITEBYTECODE=1 python3 "$here/fake_model.py" "$scenario" "$out/requests.jsonl" 0 "$out/pem" >"$out/port" & server=$!
 trap 'kill $server 2>/dev/null' EXIT
 until [ -s "$out/port" ]; do sleep 0.02; done
@@ -43,5 +44,5 @@ PY
 cd "$work/project"
 env -i PATH="$PATH" HOME="$work/home" XDG_RUNTIME_DIR="$out/run" LANG=C.UTF-8 TERM=dumb \
     OPENCODE_API_KEY=test-key YOKE_OPENCODE_GO_BASE_URL="http://127.0.0.1:$port" \
-    LD_PRELOAD="$out/offline.so" YOKE_TEST_TLS_PORT="$tls" YOKE_DISABLE_TLS=1 \
+    LD_PRELOAD="$offline" YOKE_TEST_TLS_PORT="$tls" YOKE_DISABLE_TLS=1 \
     "$@" >"$out/stdout" 2>"$out/stderr" || echo "exit $?" >>"$out/stderr"

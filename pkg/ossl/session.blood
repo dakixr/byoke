@@ -1,0 +1,127 @@
+/// One TLS session over a nonblocking socket. Its handle is OpenSSL's pointer.
+namespace ossl
+
+priv enum Step {
+    Done(u64),
+    WantRead,
+    WantWrite,
+    /// The connection went away without the goodbye that TLS asks for.
+    Truncated(str),
+    Failed(str),
+}
+
+/// `fd` stays the caller's when this fails.
+priv fn open_session(fd: i32, name: str, h2: bool, verify: bool) -> Option<u64> needs { Sys, Library, std.os.Libc } {
+    if fd < 0 || name == "" || name.len() > 255 { return .None }
+    let ctx = Library.context(verify)
+    let method = Library.method()
+    if ctx == 0 || method == 0 { return .None }
+    std.os.fcntl_nonblocking(fd,true) ?? return .None
+    if std.os.target() is .MacOs {
+        let sock = std.os.from_raw(fd)
+        std.os.set_option(sock,std.os.SOL_SOCKET,std.os.SO_NOSIGPIPE,1) ?? ()
+        let _ = std.os.into_raw(move sock)
+    }
+    let ssl = Sys.new(ctx)
+    if ssl == 0 { return .None }
+    let bio = Sys.bio_new(method)
+    if bio != 0 {
+        Sys.bio_set_data(bio,fd.to_u64())
+        Sys.bio_init(bio,1)
+        Sys.set_bio(ssl,bio,bio)
+        if set_peer(ssl,name) && Sys.set_alpn(ssl,if h2 { "\x02h2\x08http/1.1" } else { "\x08http/1.1" }) == 0 {
+            Sys.connect_state(ssl)
+            return .Some(ssl)
+        }
+    }
+    Sys.clear_errors()
+    Sys.free(ssl)
+    .None
+}
+
+/// An IP address is compared with the addresses in the certificate, and is not sent as a name.
+priv fn set_peer(ssl: u64, name: str) -> bool needs { Sys } {
+    provide { std.mem.Arena } {
+        let host = std.ffi.CStr.from_str(name) ?? return false
+        if Sys.param_ip(Sys.param(ssl),host) == 1 { return true }
+        // 55 sets the name to send, of kind 0.
+        Sys.set_host(ssl,host) == 1 && Sys.ctrl_name(ssl,55,0,host) == 1
+    }
+}
+
+priv fn begin(ssl: u64) needs { Sys } {
+    Sys.clear_errors()
+    // Forgets an earlier reason.
+    let bio = Sys.get_bio(ssl)
+    Sys.bio_set_data(bio,descriptor(bio).to_u64())
+}
+
+/// Why a call did not finish. `Done(0)` is the server's proper goodbye.
+priv fn explain(ssl: u64, result: i32) -> Step needs { Sys, launch.Raw } {
+    let kind = Sys.error(ssl,result)
+    if kind == 2 { return .WantRead }
+    if kind == 3 { return .WantWrite }
+    if kind == 6 { return .Done(0) }
+    let verdict = Sys.verify_result(ssl)
+    let code = Sys.last_error()
+    // System errors have the top bit and no such reason.
+    let cut = code != 0 && code & 0x8000_0000 == 0 && code & 0x7f_ffff == 294
+    let detail: str = if verdict != 0 && Sys.verify_mode(ssl) != 0 {
+        "certificate rejected: ${std.ffi.CStr.to_str(Sys.verify_text(verdict)) ?? "unknown"}"
+    } else if code != 0 {
+        let buf = Vec.filled<u8>(256,0)
+        Sys.error_text(code,mut buf)
+        let end = buf.find_index({ b => b == 0 }) ?? buf.len()
+        std.text.from_utf8_lossy(buf.view_of()[0..end])
+    } else {
+        let reason = (Sys.bio_data(Sys.get_bio(ssl)) >> 32).to_i32()
+        "connection lost: ${if reason != 0 { launch.error_text(reason) } else { "end of file" }}"
+    }
+    Sys.clear_errors()
+    if cut || code == 0 { .Truncated(detail) } else { .Failed(detail) }
+}
+
+priv fn step_handshake(ssl: u64) -> Step needs { Sys, launch.Raw } {
+    begin(ssl)
+    let r = Sys.handshake(ssl)
+    if r == 1 { return .Done(1) }
+    unfinished(explain(ssl,r))
+}
+
+priv fn step_read(ssl: u64, mut buf: Vec<u8>) -> Step needs { Sys, launch.Raw } {
+    begin(ssl)
+    let got: u64 = 0
+    if Sys.read(ssl,mut buf,mut got) == 1 { .Done(got) } else { explain(ssl,0) }
+}
+
+priv fn step_write(ssl: u64, data: [u8]) -> Step needs { Sys, launch.Raw } {
+    begin(ssl)
+    let put: u64 = 0
+    if Sys.write(ssl,data,mut put) == 1 { .Done(put) } else { unfinished(explain(ssl,0)) }
+}
+
+/// Only a reader may meet the server's goodbye.
+priv fn unfinished(move s: Step) -> Step { if s is .Done(_) { .Truncated("connection closed") } else { s } }
+
+priv fn session_fd(ssl: u64) -> i32 needs { Sys } { descriptor(Sys.get_bio(ssl)) }
+
+priv fn session_alpn(ssl: u64) -> http.TlsAlpn needs { Sys } {
+    let name: u64 = 0
+    let length: u32 = 0
+    Sys.alpn(ssl,mut name,mut length)
+    if length == 2 { .H2 } else if length == 8 { .Http11 } else { .None }
+}
+
+priv fn session_name(ssl: u64) -> str needs { Sys } {
+    if Sys.server_name(ssl,0) is .Some(name) { std.ffi.CStr.to_str(name) ?? "" } else { "" }
+}
+
+/// Says goodbye if that needs no waiting. Closes the socket only when asked.
+priv fn close_session(ssl: u64, and_socket: bool) needs { Sys, std.os.Libc } {
+    let fd = session_fd(ssl)
+    Sys.clear_errors()
+    if and_socket && Sys.is_ready(ssl) == 1 { let _ = Sys.shutdown(ssl) }
+    Sys.clear_errors()
+    Sys.free(ssl)
+    if and_socket { std.os.close_quiet(std.os.from_raw(fd)) }
+}

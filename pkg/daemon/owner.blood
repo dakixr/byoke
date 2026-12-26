@@ -25,6 +25,9 @@ priv struct Link {
     ear: i32
 }
 
+/// Ends this worker when its daemon ends, whatever it is doing.
+priv linear struct Watch { thread: Option<std.sys.Thread<u64>>, exit: i32 = -1, stop: i32 = -1, stopped: i32 = -1 }
+
 priv layer Linked(move link: std.sync.Shared<Link>): Owner needs { std.os.Libc, std.sys.Poll } {
     defer close_link(move link)
     fn emit(data: [u8]) {
@@ -54,9 +57,43 @@ priv layer Linked(move link: std.sync.Shared<Link>): Owner needs { std.os.Libc, 
 
 priv fn close_link(move link: std.sync.Shared<Link>) {
     std.sync.Shared.release_with(move link) { move l => {
-        let Link {output,cancelled:_,busy:_,bell:_,ear:_} = l
+        let Link {output,..} = move l
         let _ = std.sync.Mutex.into_inner(move output)
     } }
+}
+
+/// The thread. It returns when `stopped` closes.
+priv fn wait_to_end(exit: i32,stopped: i32) -> u64 needs { Native, std.os.Libc } {
+    let batch = std.os.poll_batch(exit,std.os.POLLIN)
+    batch.items[1] = std.os.PollFd {fd:stopped,events:std.os.POLLIN,revents:0}
+    while (std.os.Libc.poll(mut batch,std.ffi.CNfds.from_u64(2),-1) ?? 0)<=0 {}
+    if batch.items[0].revents!=0 { Native._exit(1) }
+    0
+}
+
+priv fn stop_following(move watch: Watch) needs { launch.Raw } {
+    let Watch {thread,exit,stop,stopped} = move watch
+    launch.close(stop)
+    if move thread is .Some(t) { let _ = std.sys.Thread.join(move t) }
+    launch.close(exit)
+    launch.close(stopped)
+}
+
+/// Linux ends the worker itself. Elsewhere a thread waits for the daemon's end.
+priv fn follow(parent: i32) -> Watch needs { Native, launch.Raw, std.os.Libc, std.sys.Threads } {
+    let watch = if std.os.linux() {
+        // PR_SET_PDEATHSIG, SIGKILL
+        let _ = Native.prctl(1,9)
+        Watch {thread:.None}
+    } else {
+        let exit = launch.watch_exit(parent)
+        let (stopped,stop) = launch.open_pipe() ?? (-1,-1)
+        let thread = std.sys.Thread.spawn<(i32,i32),u64>((exit,stopped),.{},{ move p => wait_to_end(p.0,p.1) }).ok()
+        Watch {thread,exit,stop,stopped}
+    }
+    // It may have ended before this.
+    if Native.getppid()!=parent { Native._exit(1) }
+    watch
 }
 
 /// A closed owner stays readable. Its end is noticed elsewhere, so this must not count as rest.
@@ -73,14 +110,16 @@ priv fn wait_for_owner(ear: i32) -> bool needs { std.sys.Poll } fails { std.sys.
 
 /// `args` are the owner's process and the file limit from before it raised its own. A daemon up to 0.19.1 whose
 /// program was replaced while it was busy passes none.
-priv fn open_link(args: Vec<str>) -> Option<std.sync.Shared<Link>> needs { Native, std.os.Libc } {
+priv fn open_link(args: Vec<str>) -> Option<(std.sync.Shared<Link>,Watch)> needs { Native, launch.Raw, std.os.Libc, std.sys.Threads } {
     let parent = std.num.parse_u64(args.get_cloned(0) ?? "0") ?? return .None
-    if parent>std.i32.MAX.to_u64() || Native.follow_parent(parent.to_i32())!=0 { return .None }
+    if parent>std.i32.MAX.to_u64() { return .None }
     let soft = std.num.parse_u64(args.get_cloned(1) ?? "") ?? 0
     let hard = std.num.parse_u64(args.get_cloned(2) ?? "") ?? 0
     if soft>0 { let _ = try Native.setrlimit(file_limit_kind(),FileLimit {soft,hard}) }
     std.os.fcntl_nonblocking(CONTROL,true) ?? return .None
     let (bell,ear) = std.os.unix_pair_nonblocking() ?? return .None
-    .Some(std.sync.Shared.new(Link {output:std.sync.Mutex.new(true),cancelled:std.sync.Atomic.new(0),busy:std.sync.Atomic.new(false),
-        bell:std.os.into_raw(move bell),ear:std.os.into_raw(move ear)}))
+    let watch = follow(if parent==0 { Native.getppid() } else { parent.to_i32() })
+    let link = std.sync.Shared.new(Link {output:std.sync.Mutex.new(true),cancelled:std.sync.Atomic.new(0),busy:std.sync.Atomic.new(false),
+        bell:std.os.into_raw(move bell),ear:std.os.into_raw(move ear)})
+    .Some((link,watch))
 }

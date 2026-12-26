@@ -170,7 +170,7 @@ priv fn patched(v: std.json.Value, p: Policy) -> std.json.Value fails { Error } 
 
 /// Copies a definition into the selected scope on first edit, preserving
 /// unknown fields and leaving the Python global file alone.
-priv fn persist_edit(w: yoke.Workspace, scope: Scope, p: Policy) needs { std.sys.Fs, Sys } fails { Error } {
+priv fn persist_edit(w: yoke.Workspace, scope: Scope, p: Policy) needs { std.sys.Fs, std.os.Libc } fails { Error } {
     let config = load(w)?
     let dir = if scope == .Repo { "${w.root}/.yoke" } else { "${w.home}/.byoke" }
     let path = "$dir/mcp.json"
@@ -191,7 +191,7 @@ priv fn persist_edit(w: yoke.Workspace, scope: Scope, p: Policy) needs { std.sys
     let base = if doc.get_view("mcp_servers").is_none() { replace_key(doc, "mcpServers", "")? } else { doc.clone() }
     let raw = replace_key(base, "mcp_servers", updated.encode())?.encode()
     let body = "${std.json.format_pretty(raw) ?? raw}\n"
-    if Sys.save(dir, w.home, body) != 1 { fail problem("Could not write MCP config `$path`") }
+    save_config(dir, w.home, body) ?? fail problem("Could not write MCP config `$path`")
 }
 
 /// A tool toggle for either edit() or a session policy.

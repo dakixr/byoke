@@ -252,7 +252,7 @@ priv fn diagnostics(m: Manager, server: str) -> str needs { Sys } {
         for slot in st.slots.view_linear() {
             if slot.server.name == server {
                 tail = slot.session.with_mutex { mut s =>
-                    if s.handle == 0 { s.stderr.clone() } else { read_stderr(s.handle) }
+                    if s.program.pid != 0 { Child.last_words(mut s.program) } else { s.stderr.clone() }
                 }
             }
         }

@@ -1,6 +1,6 @@
 namespace daemon
 
-priv const BUILD: str = "byoke-0.19.3"
+priv const BUILD: str = "byoke-0.19.4"
 priv const FEATURES: str = """
     {"protocolVersion":"3","features":{"globalEvents":true,"promptAdmission":true,"inputLifecycle":true,"steering":true,"userShell":true,"fileMentions":true,"queueEditor":true,"sessionTree":true,"toolInspector":true,"processInspector":true,"pty":false,"permissions":true,"questions":false,"mcp":true,"skills":true,"images":true,"sessionArchive":true,"sessionTitleRegeneration":true,"delegation":true,"coldCompaction":true,"inlineHTML":true},"limits":{"maxPromptBytes":1048576,"maxAttachmentBytes":20971520,"historyPageMax":200}}
     """
@@ -30,7 +30,7 @@ priv fn route(mut s: Server,mut db: store.Store,r: Request) -> Response needs { 
     if r.path=="process" || r.path.starts_with("process/") { return processes(mut s,r)? }
     let method = "${r.method} ${r.path}"
     match method {
-        "GET health" => return data(yoke.Obj.new().bool("healthy",true).str("version","0.19.3").str("protocolVersion","3").str("buildID",BUILD).done()),
+        "GET health" => return data(yoke.Obj.new().bool("healthy",true).str("version","0.19.4").str("protocolVersion","3").str("buildID",BUILD).done()),
         "GET openapi.json" => return Response {body:SCHEMA.clone()},
         "GET daemon/identity" => {
             let nonce = param(r,"nonce")
@@ -114,7 +114,7 @@ priv fn git(dir: str) -> str needs { std.sys.Fs } {
 priv fn catalog(s: Server,r: Request) -> Response needs { Needs } {
     let dir = r.query.lookup("directory") ?? s.home.clone()
     if r.path=="location" {
-        if Native.directory(dir)==0 { return problem(400,"workspace_unavailable") }
+        if !is_folder(dir) { return problem(400,"workspace_unavailable") }
         let parts = dir.split("/")
         let name = parts.pop() ?? ""
         return data(yoke.Obj.new().str("directory",dir).str("name",name).raw("git",git(dir)).done())
@@ -122,12 +122,12 @@ priv fn catalog(s: Server,r: Request) -> Response needs { Needs } {
     if r.path=="location/browse" {
         let path = param(r,"path")
         let root = if path=="~" { s.home.clone() } else if path.starts_with("~/") { std.path.join(s.home,path[2..path.len()].clone()) } else { path }
-        if Native.directory(root)==0 { return problem(400,"workspace_unavailable") }
+        if !is_folder(root) { return problem(400,"workspace_unavailable") }
         let entries: Vec<str> = []
         for e in std.sys.Fs.list(root) ?? [] {
             if entries.len()>=(if r.query.contains("limit") { page_limit(r) } else { 500 }) { break }
             let child = std.path.join(root,e.name)
-            if Native.directory(child)!=0 { entries.push(yoke.Obj.new().str("name",e.name).str("directory",child).done()) }
+            if is_folder(child) { entries.push(yoke.Obj.new().str("name",e.name).str("directory",child).done()) }
         }
         let parent = std.path.parent(root) ?? ""
         return data(yoke.Obj.new().str("browseDirectory",root).raw("parentDirectory",nullable(parent)).str("selectableDirectory",root).str("separator","/").raw("entries",yoke.json_list(entries)).done())
@@ -254,10 +254,10 @@ priv fn maintain(mut s: Server,mut db: store.Store) needs { Needs } fails { stor
     save_looks(mut s,mut db,false)
 }
 
-priv fn announce(port: u64,token: str,browser: bool) -> u8 needs { Native,std.sys.Stdio } {
+priv fn announce(port: u64,token: str,browser: bool) -> u8 needs { OpenNeeds,std.sys.Stdio } {
     let url = "http://127.0.0.1:$port/#token=$token"
     if print_line(url)!=0 { return 1 }
-    if browser && Native.browser(url)!=0 { std.sys.Stdio.eprintln("Could not open browser. Open the printed address manually.")
+    if browser && !open_browser(url) { std.sys.Stdio.eprintln("Could not open browser. Open the printed address manually.")
         return 1 }
     0
 }

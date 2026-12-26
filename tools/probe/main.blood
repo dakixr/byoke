@@ -2,7 +2,7 @@ namespace probe
 
 /// `probe SCENARIO.json BASE_URL DATA_DIR` runs each turn and prints one JSON line per result.
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks, http.DnsLookup, ossl.Live(true) } {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, launch.Raw, std.tasks.PoolTasks, http.DnsLookup, ossl.System(), ossl.Live(true) } {
         let args = std.os.args()
         if args.len() != 3 { return 2 }
         let scenario = std.json.Value.parse(std.sys.Fs.read_text(args[0]) ?? "") ?? return 2

@@ -1,0 +1,66 @@
+/// Preloaded into a program on Linux x86-64, it leads every host name to this machine and HTTPS to the test
+/// server:
+///     LD_PRELOAD=build/offline.so YOKE_TEST_TLS_PORT=PORT program
+/// Two functions here take the place of the system's. Every `u64` is an address.
+namespace offline
+
+priv shareable extern service Sys {
+    fn getenv(name: std.ffi.CStr) -> Option<std.ffi.CStr> = "getenv";
+    fn malloc(size: u64) -> u64 = "malloc";
+    fn connect(number: i64, fd: i64, address: u64, length: u64) -> i64 = "syscall";
+    fn connect_to(number: i64, fd: i64, address: Address, length: u64) -> i64 = "syscall";
+}
+
+/// `sockaddr_in`. The port and the host have their highest byte first.
+@repr(C) @derive(Copy) priv struct Address { family: u16 = 2, port: u16, host: u32 = 0x0100_007f, zero: u64 = 0 }
+
+/// `addrinfo`, with its address behind it. `freeaddrinfo` frees both as one piece.
+@repr(C) @derive(Copy) priv struct Answer {
+    flags: i32 = 0, family: i32 = 2, kind: i32, protocol: i32, length: u64 = 16, address: u64, name: u64 = 0, next: u64 = 0
+    target: Address
+}
+/// The start of `addrinfo`, as the question.
+@repr(C) @derive(Copy) priv struct Hints { flags: i32 = 0, family: i32 = 0, kind: i32 = 0, protocol: i32 = 0 }
+
+priv const HTTPS: u16 = 443
+priv const SYS_CONNECT: i64 = 42
+priv const EAI_NONAME: i32 = -2
+priv const EAI_MEMORY: i32 = -10
+
+priv fn swapped(port: u16) -> u16 { ((port & 255) << 8) | (port >> 8) }
+
+priv fn number(text: Option<std.ffi.CStr>) -> u16 {
+    let .Some(c) = text else { return 0 }
+    let s = std.ffi.CStr.to_str(c) ?? return 0
+    if s == "https" { return HTTPS }
+    if s == "http" { return 80 }
+    let n = std.num.parse_u64(s) ?? 0
+    if n < 65536 { n.to_u16() } else { 0 }
+}
+
+/// Whatever the host, the answer is this machine.
+@export("getaddrinfo") pub fn resolve(_host: u64, service: Option<std.ffi.CStr>, hints: Option<std.ffi.Ptr<Hints>>, out: std.ffi.MutPtr<u64>) -> i32 {
+    provide { Sys, std.Unsafe } {
+        let ask = if hints is .Some(h) { h.read() } else { Hints {} }
+        if ask.family != 0 && ask.family != 2 { return EAI_NONAME }
+        let kind = if ask.kind == 0 { 1 } else { ask.kind }
+        let at = Sys.malloc(64)
+        if at == 0 { return EAI_MEMORY }
+        std.ffi.MutPtr.from_raw<Answer>(at).write(Answer { kind, protocol: if kind == 2 { 17 } else { 6 }, address: at + 48, target: Address { port: swapped(number(service)) } })
+        out.write(at)
+        0
+    }
+}
+
+@export("connect") pub fn redirect(fd: i32, address: u64, length: u32) -> i32 {
+    provide { Sys, std.Unsafe } {
+        if address != 0 && length == 16 {
+            let to = std.ffi.Ptr.from_raw<Address>(address).read()
+            let port = number(Sys.getenv(c"YOKE_TEST_TLS_PORT"))
+            if to.family == 2 && to.port == swapped(HTTPS) && port != 0 {
+                return Sys.connect_to(SYS_CONNECT,fd.to_i64(),Address { port: swapped(port) },16).to_i32()
+            }
+        }
+        Sys.connect(SYS_CONNECT,fd.to_i64(),address,length.to_u64()).to_i32()
+    }
+}

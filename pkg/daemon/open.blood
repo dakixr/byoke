@@ -1,0 +1,43 @@
+/// Programs the daemon starts for the person at this computer.
+namespace daemon
+
+priv bundle OpenNeeds = { launch.Raw, std.os.Libc, std.sys.Env }
+
+priv fn opener() -> str { if std.os.target() is .MacOs { "open" } else { "xdg-open" } }
+
+priv fn environment() -> Vec<str> needs { std.sys.Env } { std.sys.Env.vars().map({ v => "${v.0}=${v.1}" }) }
+
+/// Whether the browser took the address.
+priv fn open_browser(url: str) -> bool needs { OpenNeeds } {
+    let pid = launch.start(launch.Program {argv:[opener(),url.clone()],env:environment(),cwd:"/"}) ?? return false
+    launch.wait(pid)==0
+}
+
+@derive(Copy,Eq) priv enum Opened { Done, Missing, OtherType, NoOpener }
+
+/// Opens a document in its usual app, which outlives this call. A link must lead to the same type of file.
+priv fn open_document(path: str) -> Opened needs { OpenNeeds,std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) ?? return .Missing
+    let st = std.sys.Fs.stat(real) ?? return .Missing
+    if st.kind!=.File { return .Missing }
+    if extension(path)=="" || extension(path)!=extension(real) { return .OtherType }
+    match try launch.start(launch.Program {argv:[opener(),real],env:environment(),cwd:"/",detached:true}) {
+        .Ok(_) => .Done,
+        .Err(_) => .NoOpener,
+    }
+}
+
+priv fn extension(path: str) -> str {
+    let name = std.path.file_name(path) ?? return ""
+    let parts = name.split(".")
+    if parts.len()<2 { "" } else { std.text.ascii_lower_str(parts[parts.len()-1]) }
+}
+
+/// Starts this program's daemon with nothing of the terminal it came from.
+priv fn start_daemon(env: Vec<str>) needs { launch.Raw,std.os.Libc } fails { launch.Failure } {
+    let program = std.os.self_path() ?? fail launch.Failure {code:std.os.ENOENT}
+    let nothing = std.os.open("/dev/null",std.os.O_RDWR,0) ?? fail launch.Failure {code:std.os.ENOENT}
+    let fd = launch.above_stdio(std.os.into_raw(move nothing)) catch { e => fail launch.Failure {code:e.code} }
+    defer launch.close(fd)
+    let _ = launch.start(launch.Program {argv:[program,"serve","--daemon"],env:env.clone(),cwd:"/",stdin:fd,stdout:fd,stderr:fd,detached:true})?
+}

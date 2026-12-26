@@ -75,7 +75,7 @@ priv fn validate_uploads(mut db: store.Store,id: str,items: std.json.Value) -> R
         if !u.durable && u.expires_at<store.now() { return problem(404,"upload_not_found") }
         total+=bytes.len()
         if total>20_971_520 { return problem(413,"attachment_too_large") }
-        if Native.materialize(std.path.parent(db.path) ?? "",key,bytes)!=0 { return problem(503,"storage_unavailable") }
+        if (try materialize(std.path.parent(db.path) ?? "",key,bytes)).is_err() { return problem(503,"storage_unavailable") }
     }
     Response {}
 }
