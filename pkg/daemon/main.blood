@@ -1,11 +1,11 @@
 namespace daemon
 
 /// Pass argv without the executable name. Dispatch before loading any project config.
-pub fn command(args: Vec<str>) -> u8 needs { yoke.TurnNeeds, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.os.Libc, walk.DarwinBulkSys, Net } {
+pub fn command(args: Vec<str>) -> u8 needs { yoke.TurnNeeds, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.os.Libc, walk.DarwinBulkSys, std.sys.ProcSys, Native } {
     let name = args.get_cloned(0) ?? return 2
     let rest = args.slice(1,args.len())
     let code: u8 = match name {
-        "daemon-worker" => work(),
+        "daemon-worker" => work(rest),
         "daemon-search" => {
             if rest.len() < 2 { return 2 }
             let flags = rest.slice(1, rest.len())
@@ -29,7 +29,7 @@ priv fn print_line(text: str) -> u8 needs { std.sys.Stdio } {
     0
 }
 
-pub fn control(args: Vec<str>) -> u8 needs { Needs } {
+pub fn control(args: Vec<str>) -> u8 needs { Basics } {
     let op = args.get_cloned(0) ?? "status"
     if op!="status" && op!="restart" && op!="stop" { return 2 }
     let json = args.contains("--json")
@@ -69,7 +69,7 @@ pub fn control(args: Vec<str>) -> u8 needs { Needs } {
     print_line(if json { result.encode() } else if op=="stop" { "byoke daemon $pid stopped." } else { "byoke daemon $pid restarts once its turns finish." })
 }
 
-pub fn resume(args: Vec<str>) -> u8 needs { Needs } {
+pub fn resume(args: Vec<str>) -> u8 needs { Basics } {
     let c = connect() ?? return 1
     let id = args.get_cloned(0) ?? ""
     if id=="" { return print_line((c.request("GET","/session") ?? return 1).encode()) }
@@ -78,7 +78,7 @@ pub fn resume(args: Vec<str>) -> u8 needs { Needs } {
     let _ = c.request("GET",path) ?? return 1
     if args.find_index({ a => a=="--headless" || a=="-p" }) is .Some(i) {
         let prompt = args.get_cloned(i+1) ?? return 2
-        let owner = "cli-${Net.pid()}"
+        let owner = "cli-${Native.getpid()}"
         c.attach(id,owner,std.sys.Env.vars()) ?? return 1
         defer { let _ = c.request("DELETE","$path/client?owner=$owner") ?? .Null }
         let body = yoke.Obj.new().str("clientID",owner).raw("prompt",yoke.Obj.new().str("text",prompt).done()).done()
@@ -103,7 +103,7 @@ pub fn resume(args: Vec<str>) -> u8 needs { Needs } {
     print_line((c.request("GET","$path/message?order=asc") ?? return 1).encode())
 }
 
-pub fn session_handoff(args: Vec<str>) -> u8 needs { Needs } {
+pub fn session_handoff(args: Vec<str>) -> u8 needs { Basics } {
     let home = std.sys.Env.var("HOME") ?? return 1
     let id = args.get_cloned(0) ?? return 2
     let db = store.Store.open_existing("$home/.byoke/sessions.db") ?? return 1
@@ -115,7 +115,7 @@ pub fn session_handoff(args: Vec<str>) -> u8 needs { Needs } {
     print_line(if args.contains("--json") { h.json() } else { h.markdown() })
 }
 
-pub fn db_command(args: Vec<str>) -> u8 needs { Needs } {
+pub fn db_command(args: Vec<str>) -> u8 needs { Basics } {
     let home = std.sys.Env.var("HOME") ?? return 1
     let path = "$home/.byoke/sessions.db"
     let op = args.get_cloned(0) ?? "info"

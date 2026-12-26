@@ -117,7 +117,7 @@ priv fn subscribe(mut s: Server,r: Request) -> Response needs { Needs } {
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
     if Net.send(r.fd,head,0) != 0 { return problem(503,"unavailable") }
     if only { frame(r.fd,"daemon.lease","",lease) } else {
-        let payload = yoke.Obj.new().str("serverInstanceID","daemon_${Net.pid()}").done()
+        let payload = yoke.Obj.new().str("serverInstanceID","daemon_${Native.getpid()}").done()
         frame(r.fd,"server.connected","connected",envelope("connected","server.connected",0,"","",payload))
     }
     s.streams.insert(r.fd,Stream {session:param(r,"sessionID"),lease,only_lease:only})

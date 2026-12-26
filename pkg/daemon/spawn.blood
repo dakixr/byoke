@@ -1,0 +1,77 @@
+/// Worker processes, from the daemon's side.
+namespace daemon
+
+/// Descriptors the daemon keeps for itself: the database, uploads and clients.
+priv const SPARE: u64 = 32
+
+/// A worker's stdin and stdout are one stream socket, and descriptor 3 is its control socket, where every
+/// message arrives whole. Fails when the computer has no room now.
+pub fn Hub.spawn(mut h: Hub, env: str) -> i32 needs { HubNeeds } fails { std.os.Errno } {
+    if env!="" && !env.ends_with("\0") { fail std.os.Errno {code:std.os.EINVAL} }
+    let vars: Vec<str> = []
+    if env=="" { for pair in std.sys.Env.vars() { vars.push("${pair.0}=${pair.1}") } }
+    for entry in env.split("\0") { if entry!="" { vars.push(entry.clone()) } }
+
+    let (mine,theirs) = std.os.unix_pair()?
+    let stream = std.os.into_raw(move mine)
+    errdefer drop_fd(stream)
+    defer std.os.close_quiet(move theirs)
+    let control = control_pair()?
+    errdefer drop_fd(control.a)
+    defer drop_fd(control.b)
+    let now = FileLimit {}
+    let _ = Native.getrlimit(file_limit_kind(),mut now)?
+    if control.b.to_u64()+SPARE>now.soft { fail std.os.Errno {code:std.os.EMFILE} }
+    std.os.fcntl_nonblocking(stream,true)?
+    let argv: Vec<str> = [h.program.clone(),"daemon-worker","${Native.getpid()}","${h.limit.soft}","${h.limit.hard}"]
+    let pid = launch(h.program,argv,vars,theirs.borrow().raw_fd(),control.b)?
+    Hub.join(mut h,Peer {fd:stream,since:tick(),pid,control:control.a})
+}
+
+/// Blood's own pairs are streams. Both ends close when a program starts, and the first never blocks.
+priv fn control_pair() -> SocketPair needs { Native, std.os.Libc } fails { std.os.Errno } {
+    let pair = SocketPair {}
+    let _ = Native.socketpair(std.os.AF_UNIX,2,0,mut pair)?
+    errdefer { drop_fd(pair.a)
+        drop_fd(pair.b) }
+    for fd in [pair.a,pair.b] { let _ = std.os.Libc.fcntl(fd,2,std.os.FD_CLOEXEC)? }
+    std.os.fcntl_nonblocking(pair.a,true)?
+    pair
+}
+
+/// Everything but the three sockets closes on its own. The daemon holds back signals that a worker needs.
+priv fn launch(program: str, argv: Vec<str>, vars: Vec<str>, stream: i32, control: i32) -> i32 needs { std.sys.ProcSys } fails { std.os.Errno } {
+    let actions = std.sys.SpawnActions {words:[0;12]}
+    let attrs = std.sys.SpawnAttrs {words:[0;48]}
+    checked(std.sys.ProcSys.actions_init(mut actions))?
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    checked(std.sys.ProcSys.attrs_init(mut attrs))?
+    defer { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
+    checked(std.sys.ProcSys.actions_dup(mut actions,stream,0))?
+    checked(std.sys.ProcSys.actions_dup(mut actions,stream,1))?
+    checked(std.sys.ProcSys.actions_dup(mut actions,control,3))?
+    let none = std.sys.SigSet {words:[0;16]}
+    checked(std.sys.ProcSys.attrs_sigmask(mut attrs,mut none))?
+    // Hangup, interrupt and terminate: bits 0, 1 and 14.
+    let usual = std.sys.SigSet {words:[0;16]}
+    usual.words[0]=16387
+    checked(std.sys.ProcSys.attrs_sigdefault(mut attrs,mut usual))?
+    checked(std.sys.ProcSys.attrs_flags(mut attrs,std.sys.SPAWN_SETSIGMASK|std.sys.SPAWN_SETSIGDEF))?
+    let pid = std.sys.SpawnPid {value:0}
+    checked(std.sys.ProcSys.spawn_attrs(mut pid,program,.Some(actions),.Some(attrs),argv,vars)?)?
+    pid.value
+}
+
+/// These calls return the error itself.
+priv fn checked(code: i32) fails { std.os.Errno } { if code!=0 { fail std.os.Errno {code} } }
+
+priv fn end_worker(pid: i32) needs { std.sys.ProcSys } {
+    let _ = std.sys.ProcSys.kill(pid,9)
+    while true {
+        let status = std.sys.SpawnStatus {value:0}
+        match try std.sys.ProcSys.wait(pid,mut status,0) {
+            .Err(e) => if e.code!=std.os.EINTR { return },
+            .Ok(_) => return,
+        }
+    }
+}

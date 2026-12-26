@@ -39,7 +39,7 @@ priv fn unchanged(told: std.sync.Shared<std.sync.Mutex<Vec<yoke.Message>>>,messa
 }
 
 /// The daemon already knows the first `from` messages.
-priv fn observe(provider: str,model: str,effort: str,kind: str,messages: Vec<yoke.Message>,tools: str,reply: yoke.Reply,from: u64=0) needs { Net } {
+priv fn observe(provider: str,model: str,effort: str,kind: str,messages: Vec<yoke.Message>,tools: str,reply: yoke.Reply,from: u64=0) needs { Owner } {
     let u=reply.usage
     let o=yoke.Obj.new().str("event","observation").str("provider",provider).str("model",model).str("kind",kind)
         .raw("input","${u.input}").raw("output","${u.output}").raw("total","${u.total}").raw("cached","${u.cached}")

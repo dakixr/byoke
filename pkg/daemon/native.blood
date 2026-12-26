@@ -1,0 +1,49 @@
+namespace daemon
+
+/// What Blood's library leaves out: a few system calls, and the C in `files.c`, `process.c` and `assets.c`.
+pub shareable extern service Native {
+    priv fn getpid() -> i32 = "getpid";
+    priv fn getuid() -> u32 = "getuid";
+    priv fn umask(mode: u32) -> u32 = "umask";
+    priv fn getrlimit(kind: i32, mut limit: FileLimit) -> i32 fails { std.os.Errno } = "getrlimit";
+    priv fn setrlimit(kind: i32, limit: FileLimit) -> i32 fails { std.os.Errno } = "setrlimit";
+    priv fn socketpair(family: i32, kind: i32, protocol: i32, mut pair: SocketPair) -> i32 fails { std.os.Errno } = "socketpair";
+
+    priv fn directory(path: [u8]) -> i32 = "yb_dir";
+    priv fn project(path: [u8]) -> i32 = "yb_project";
+    priv fn list(root: [u8], path: [u8], mut out: [u8]) -> i64 = "yb_list";
+    priv fn file(root: [u8], path: [u8], mut out: [u8]) -> i64 = "yb_file";
+    priv fn materialize(base: [u8], id: [u8], data: [u8]) -> i32 = "yb_materialize";
+
+    priv fn follow_parent(parent: i32) -> i32 = "yb_follow_parent";
+    priv fn autostart(program: [u8], env: [u8]) -> i32 = "yb_autostart";
+    priv fn browser(url: [u8]) -> i32 = "yb_browser";
+    priv fn document(path: [u8]) -> i32 = "yb_document";
+
+    priv fn asset(path: [u8]) -> i32 = "yb_asset";
+    priv fn asset_size(asset: i32) -> u64 = "yb_asset_size";
+    priv fn asset_type(asset: i32, mut out: [u8]) -> u64 = "yb_asset_type";
+    priv fn asset_read(asset: i32, from: u64, mut out: [u8]) -> u64 = "yb_asset_read";
+}
+
+@repr(C) @derive(Copy)
+pub struct FileLimit { soft: u64 = 0, hard: u64 = 0 }
+
+@repr(C) @derive(Copy)
+pub struct SocketPair { a: i32 = -1, b: i32 = -1 }
+
+priv fn file_limit_kind() -> i32 { if std.os.target() is .MacOs { 8 } else { 7 } }
+
+/// Each worker takes two files. macOS starts at 256 and refuses more than it allows a process.
+/// Returns the limit from before, for the programs that workers start.
+priv fn raise_file_limit() -> FileLimit needs { Native } {
+    let before = FileLimit {}
+    let _ = Native.getrlimit(file_limit_kind(),mut before) ?? return FileLimit {}
+    let want: u64 = 65536
+    while want>before.soft && want>=1024 {
+        let raised = FileLimit {soft:std.num.min(want,before.hard),hard:before.hard}
+        if (try Native.setrlimit(file_limit_kind(),raised)).is_ok() { break }
+        want/=2
+    }
+    before
+}

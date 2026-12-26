@@ -6,7 +6,7 @@ priv fn selection(i: store.SessionInfo) -> str {
 priv fn session_json(mut db: store.Store,i: store.SessionInfo) -> str needs { Needs } fails { store.Error } {
     let all=db.summaries([i.id.clone()])?
     let more=all.get_view(i.id) ?? fail store.Error.SessionNotFound {id:i.id.clone()}
-    session_row(db.path,i,more,Net.directory(i.workspace ?? "")!=0,"")
+    session_row(db.path,i,more,Native.directory(i.workspace ?? "")!=0,"")
 }
 priv fn session_row(database: str,i: store.SessionInfo,more: store.Summary,exists: bool,snippet: str) -> str {
     let dir = i.workspace ?? ""
@@ -39,7 +39,7 @@ priv fn list_sessions(mut db: store.Store,r: Request) -> Response needs { Needs 
         let more = all.get_view(item.info.id) ?? continue
         let dir = item.info.workspace ?? ""
         // Many sessions share a folder.
-        if !folders.contains(dir) { folders.insert(dir.clone(),Net.directory(dir)!=0) }
+        if !folders.contains(dir) { folders.insert(dir.clone(),Native.directory(dir)!=0) }
         items.push(session_row(db.path,item.info,more,folders.lookup(dir) ?? false,item.excerpt))
         if page.more { next = item.info.id.clone() }
     }
@@ -82,7 +82,7 @@ priv const STARTUP: str = "{\"warnings\":[],\"activeSkills\":[],\"toolReport\":{
 priv fn create(mut s: Server,mut db: store.Store,b: std.json.Value) -> Response needs { Needs } fails { store.Error } {
     let loc = b.get_view("location") ?? return bad()
     let dir = yoke.opt_str(loc,"directory") ?? return bad()
-    if Net.directory(dir)==0 { return problem(400,"workspace_unavailable") }
+    if Native.directory(dir)==0 { return problem(400,"workspace_unavailable") }
     let id = yoke.opt_str(b,"id") ?? store.new_session_id()?
     if !store.is_session_id(id) { return bad() }
     let origin = yoke.opt_str(b,"origin") ?? "web"
@@ -187,7 +187,7 @@ priv fn session_route(mut s: Server,mut db: store.Store,r: Request) -> Response 
         "POST fork" => {
             let loc = b.get("location") ?? .Null
             let dir = yoke.opt_str(loc,"directory")
-            if Net.directory(dir ?? info.workspace ?? "")==0 { return problem(400,"workspace_unavailable") }
+            if Native.directory(dir ?? info.workspace ?? "")==0 { return problem(400,"workspace_unavailable") }
             let child = db.fork(id,store.Fork {id:yoke.opt_str(b,"id"),title:yoke.opt_str(b,"title"),workspace:dir,leaf:yoke.opt_str(b,"fromEntryID")})?
             let _ = publish(s,mut db,child.id,"session.created",yoke.Obj.new().str("sessionID",child.id).done())?
             return data(session_json(mut db,child)?)
@@ -199,7 +199,7 @@ priv fn session_route(mut s: Server,mut db: store.Store,r: Request) -> Response 
                 if c.session==id && c.exit=="null" { return problem(409,"session_workspace_busy") }
             }
             let dir = field(b,"directory")
-            if Net.directory(dir)==0 { return problem(400,"workspace_unavailable") }
+            if Native.directory(dir)==0 { return problem(400,"workspace_unavailable") }
             let old = info.workspace ?? ""
             if (yoke.opt_str(b,"expectedDirectory") ?? old.clone())!=old { return problem(409,"session_workspace_conflict") }
             info = db.relocate(id,dir)?

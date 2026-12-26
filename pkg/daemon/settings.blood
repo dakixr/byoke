@@ -120,7 +120,7 @@ priv fn file_reference(s: Server,r: Request) -> Response needs { Needs } {
     let reason=unopenable(path)
     if !open { return Response {body:yoke.Obj.new().str("path",path).raw("openUnavailable",nullable(reason)).done()} }
     if reason!="" { return problem(403,"desktop_open_unavailable",reason) }
-    match Net.document(path) {
+    match Native.document(path) {
         0 => data(yoke.ok().done()),
         1 => problem(404,"path_not_found","File was not found."),
         2 => problem(403,"desktop_open_unavailable","This link points to a file that cannot be opened from chat."),

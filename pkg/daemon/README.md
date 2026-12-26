@@ -37,7 +37,15 @@ Without room, a turn waits until another ends. Up to 50 idle workers stay for
 five minutes for the next prompt of their session. A turn gets a copy of the owner's
 environment and approval mode captured at admission. These bindings stay
 in memory. After a crash, reconnect the owner before resuming held work.
-Worker control uses a private socket pair. HTTP headers are limited to
+Worker control uses a private socket pair, where every message arrives whole.
+
+`hub.blood` owns every connection. All its I/O is nonblocking, over epoll or kqueue. Peers have serial
+numbers, because the system reuses descriptors. `listen.blood` starts and ends it, `spawn.blood` starts
+workers and `owner.blood` is the worker's side. The C that remains does no networking: `files.c` opens
+paths without following links, `process.c` holds what needs code between fork and exec or a thread of its
+own, and `assets.c` holds the web client, because Blood cannot embed files.
+
+HTTP headers are limited to
 16 KiB, JSON to 2 MiB, prompts to 1 MiB and attachments to 20 MiB in total.
 Each peer can queue 32 MiB for output. Readers that exceed this limit
 disconnect and can reload the snapshot and history.
@@ -181,6 +189,7 @@ scripts/build_linux.sh daemonprobe.main build/daemonprobe
 python3 -B tests/daemon/parity.py build/daemonprobe "$PYTHON_YOKE"
 python3 -B tests/daemon/stress.py build/daemonprobe "$PYTHON_YOKE"
 python3 -B tests/daemon/lifecycle.py build/daemonprobe
+python3 -B tests/daemon/transport.py build/daemonprobe   # client limits, slow readers, what workers inherit
 python3 -B tests/daemon/conversation.py build/daemonprobe
 for test in interactive mcp inspector projections webcache; do
     python3 -B "tests/daemon/$test.py" build/daemonprobe "$PYTHON_YOKE"

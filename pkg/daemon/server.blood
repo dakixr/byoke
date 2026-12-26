@@ -1,6 +1,6 @@
 namespace daemon
 
-priv const BUILD: str = "byoke-0.19.1"
+priv const BUILD: str = "byoke-0.19.2"
 priv const FEATURES: str = """
     {"protocolVersion":"3","features":{"globalEvents":true,"promptAdmission":true,"inputLifecycle":true,"steering":true,"userShell":true,"fileMentions":true,"queueEditor":true,"sessionTree":true,"toolInspector":true,"processInspector":true,"pty":false,"permissions":true,"questions":false,"mcp":true,"skills":true,"images":true,"sessionArchive":true,"sessionTitleRegeneration":true,"delegation":true,"coldCompaction":true,"inlineHTML":true},"limits":{"maxPromptBytes":1048576,"maxAttachmentBytes":20971520,"historyPageMax":200}}
     """
@@ -18,7 +18,7 @@ priv fn status(s: Server,mut db: store.Store) -> Response needs { Needs } fails 
     for id in s.active.keys_view() { if occupied(runtime(s,id)) { running.push(id.clone()) } }
     let work = yoke.Obj.new().raw("runningSessions",std.json.encode(running)).raw("runnableQueues",std.json.encode(db.runnable_sessions()?))
         .raw("heldQueues",std.json.encode(db.held_sessions()?)).raw("mutations","0").bool("admissionChanged",false).done()
-    data(yoke.Obj.new().raw("pid","${Net.pid()}").str("buildID",BUILD).str("protocolVersion","3").str("databasePath",db.path)
+    data(yoke.Obj.new().raw("pid","${Native.getpid()}").str("buildID",BUILD).str("protocolVersion","3").str("databasePath",db.path)
         .str("socket","${s.home}/.byoke/daemon.sock").raw("port","${s.port}").bool("idleExit",s.idle>0)
         .bool("busy",busy(s)).bool("restartPending",s.exit=="restart").raw("leases",yoke.json_list(leases(s)))
         .str("phase",if s.exit=="" { "serving" } else { "draining" }).raw("pendingExit",nullable(s.exit)).raw("exitReason","null").raw("work",work).done())
@@ -30,7 +30,7 @@ priv fn route(mut s: Server,mut db: store.Store,r: Request) -> Response needs { 
     if r.path=="process" || r.path.starts_with("process/") { return processes(mut s,r)? }
     let method = "${r.method} ${r.path}"
     match method {
-        "GET health" => return data(yoke.Obj.new().bool("healthy",true).str("version","0.19.1").str("protocolVersion","3").str("buildID",BUILD).done()),
+        "GET health" => return data(yoke.Obj.new().bool("healthy",true).str("version","0.19.2").str("protocolVersion","3").str("buildID",BUILD).done()),
         "GET openapi.json" => return Response {body:SCHEMA.clone()},
         "GET daemon/identity" => {
             let nonce = param(r,"nonce")
@@ -114,7 +114,7 @@ priv fn git(dir: str) -> str needs { std.sys.Fs } {
 priv fn catalog(s: Server,r: Request) -> Response needs { Needs } {
     let dir = r.query.lookup("directory") ?? s.home.clone()
     if r.path=="location" {
-        if Net.directory(dir)==0 { return problem(400,"workspace_unavailable") }
+        if Native.directory(dir)==0 { return problem(400,"workspace_unavailable") }
         let parts = dir.split("/")
         let name = parts.pop() ?? ""
         return data(yoke.Obj.new().str("directory",dir).str("name",name).raw("git",git(dir)).done())
@@ -122,12 +122,12 @@ priv fn catalog(s: Server,r: Request) -> Response needs { Needs } {
     if r.path=="location/browse" {
         let path = param(r,"path")
         let root = if path=="~" { s.home.clone() } else if path.starts_with("~/") { std.path.join(s.home,path[2..path.len()].clone()) } else { path }
-        if Net.directory(root)==0 { return problem(400,"workspace_unavailable") }
+        if Native.directory(root)==0 { return problem(400,"workspace_unavailable") }
         let entries: Vec<str> = []
         for e in std.sys.Fs.list(root) ?? [] {
             if entries.len()>=(if r.query.contains("limit") { page_limit(r) } else { 500 }) { break }
             let child = std.path.join(root,e.name)
-            if Net.directory(child)!=0 { entries.push(yoke.Obj.new().str("name",e.name).str("directory",child).done()) }
+            if Native.directory(child)!=0 { entries.push(yoke.Obj.new().str("name",e.name).str("directory",child).done()) }
         }
         let parent = std.path.parent(root) ?? ""
         return data(yoke.Obj.new().str("browseDirectory",root).raw("parentDirectory",nullable(parent)).str("selectableDirectory",root).str("separator","/").raw("entries",yoke.json_list(entries)).done())
@@ -252,13 +252,12 @@ priv fn maintain(mut s: Server,mut db: store.Store) needs { Needs } fails { stor
     if s.menus.len()>0 || s.naming.len()>0 { s.last=now }
     if s.exit=="" && s.idle>0 && now>=s.last+s.idle { s.exit="idle" }
     save_looks(mut s,mut db,false)
-    Net.reap()
 }
 
-priv fn announce(port: u64,token: str,browser: bool) -> u8 needs { Net,std.sys.Stdio } {
+priv fn announce(port: u64,token: str,browser: bool) -> u8 needs { Native,std.sys.Stdio } {
     let url = "http://127.0.0.1:$port/#token=$token"
     if print_line(url)!=0 { return 1 }
-    if browser && Net.browser(url)!=0 { std.sys.Stdio.eprintln("Could not open browser. Open the printed address manually.")
+    if browser && Native.browser(url)!=0 { std.sys.Stdio.eprintln("Could not open browser. Open the printed address manually.")
         return 1 }
     0
 }
@@ -268,22 +267,20 @@ priv fn serve_loop(mut s: Server,mut db: store.Store,args: Vec<str>) needs { Nee
     db.open_cooperation()?
     db.open_inspector()?
     recover(mut s,mut db)?
-    let record = yoke.Obj.new().raw("pid","${Net.pid()}").str("build_id",BUILD).str("protocol_version","3")
+    let record = yoke.Obj.new().raw("pid","${Native.getpid()}").str("build_id",BUILD).str("protocol_version","3")
         .str("socket","${s.home}/.byoke/daemon.sock").raw("port","${s.port}").str("token",s.token).bool("idle_exit",s.idle>0).raw("started_at",stamp()).done()
-    if Net.publish(record)!=0 { fail store.Error.Failed {message:"Discovery failed."} }
+    if (try std.sys.Fs.write_atomic("${s.home}/.byoke/daemon.json",record)).is_err() { fail store.Error.Failed {message:"Discovery failed."} }
     if !args.contains("--daemon") && announce(s.port.to_u64(),s.token,args.contains("--open"))!=0 {
         fail store.Error.Failed {message:"Cannot announce web UI."}
     }
-    let buf = Vec.filled<u8>(65536,0)
+    let buf = Vec.filled<u8>(READ_SIZE,0)
     while s.exit=="" || busy(s) {
-        let fd: i32 = 0
-        let local: i32 = 0
-        let n = Net.next(mut fd,mut local,mut buf)
-        if n == -2 { s.exit="signal"
-            break }
-        if n!=0 {
-            let size = if n<0 { 0 } else { n.to_u64() }
-            receive(mut s,mut db,fd,local!=0,buf.view_of()[0..size])
+        match Net.next(mut buf) {
+            .Quiet => (),
+            .Stopped => { s.exit="signal"
+                break },
+            .Data {id,local,size} => receive(mut s,mut db,id,local,buf.view_of()[0..size]),
+            .Ended {id} => receive(mut s,mut db,id,false,[]),
         }
         maintain(mut s,mut db)?
     }
@@ -294,7 +291,7 @@ priv fn serve_loop(mut s: Server,mut db: store.Store,args: Vec<str>) needs { Nee
     }
 }
 
-pub fn serve(args: Vec<str>) -> u8 needs { Needs } {
+pub fn serve(args: Vec<str>) -> u8 needs { Basics, std.sys.Poll, std.sys.Net, std.sys.Signals, std.sys.ProcSys } {
     let home = std.sys.Env.var("HOME") ?? return 1
     let base = "$home/.byoke"
     if !args.contains("--daemon") && (try connect(false)).is_ok() {
@@ -309,16 +306,21 @@ pub fn serve(args: Vec<str>) -> u8 needs { Needs } {
     let port = std.num.parse_u64(requested ?? "8771") ?? return 2
     if port>65535 { return 2 }
     let token = std.enc.hex_str(std.sys.Random.bytes(32) ?? return 1)
-    let bound = Net.start(base,port.to_i32(),if requested.is_none() { 1 } else { 0 })
-    if bound<0 { return 1 }
-    defer { Net.finish() }
+    let signals = std.sys.Signals.open([.Int,.Term,.Hup]) ?? return 1
+    defer std.sys.Signals.close(move signals) ?? ()
+    let opened = open_hub(base,port.to_u16(),requested.is_none(),signals) ?? return 1
+    let bound = opened.port
+    let hub = std.sync.Shared.new_mutex(move opened)
+    defer close_hub(move hub)
     let db = store.Store.open("$base/sessions.db") ?? return 1
     defer store.Store.close(move db)
     let idle: u64 = if args.contains("--no-idle-exit") || !args.contains("--daemon") { 0 } else { 5000 }
     let s = Server {port:bound,token,home,idle,last:tick(),heartbeat:tick()+15000}
-    serve_loop(mut s,mut db,args) catch { e => {
-        std.sys.Stdio.eprintln(e.message())
-        return 1
-    }}
+    provide { Connected(hub) } {
+        serve_loop(mut s,mut db,args) catch { e => {
+            std.sys.Stdio.eprintln(e.message())
+            return 1
+        }}
+    }
     0
 }

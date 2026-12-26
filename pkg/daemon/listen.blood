@@ -1,0 +1,67 @@
+/// Starting and ending the daemon's hub: its folder, lock, listeners and discovery file.
+namespace daemon
+
+/// Only one daemon gets past the lock. `fallback` allows another TCP port when `port` is taken.
+priv fn open_hub(base: str, port: u16, fallback: bool, signals: std.sys.SignalWatcher) -> Hub
+    needs { HubNeeds, std.sys.Fs, std.sys.Net, std.sys.Signals } fails { std.sys.IoError, std.os.Errno } {
+    let refused = std.os.Errno {code:std.os.EACCES}
+    if !base.starts_with("/") { fail refused }
+    let program = std.os.self_path()?
+    let limit = raise_file_limit()
+    // Everything the daemon writes is for this user alone.
+    let _ = Native.umask(63)
+    let _ = try std.sys.Fs.create_dir_mode(base,448)
+    let st = std.os.lstat(base)?
+    if std.sys.stat_mode(st)&61440!=16384 || std.sys.stat_uid(st)!=Native.getuid() { fail refused }
+    let folder = std.sys.Fs.open(base,.Read)?
+    defer std.os.close_quiet(move folder)
+    std.os.fchmod(folder.borrow().raw_fd(),448)?
+
+    let lock = std.sys.Fs.open("$base/daemon.lock",.ReadWriteCreateNoFollow)?
+    errdefer std.os.close_quiet(move lock)
+    std.sys.Fs.lock(lock,.ExclusiveNonBlocking)?
+    let path = "$base/daemon.sock"
+    std.os.unlink_quiet(path)
+    let unix = std.os.unix_listen(path,128)?
+    errdefer std.os.close_quiet(move unix)
+    std.os.set_nonblocking(unix)?
+    let tcp = listen_tcp(port,fallback)?
+    errdefer std.os.close_quiet(move tcp)
+    std.os.set_nonblocking(tcp)?
+    let bound = std.sys.Net.local_port(tcp)?.to_i32()
+
+    let poller = std.sys.Poll.open()?
+    errdefer std.sys.Poll.close(mut poller) ?? ()
+    let readable = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register_fd(mut poller,unix.borrow(),std.sys.Token {raw:FROM_UNIX},readable)?
+    std.sys.Poll.register_fd(mut poller,tcp.borrow(),std.sys.Token {raw:FROM_TCP},readable)?
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) { std.sys.Poll.register_fd(mut poller,fd,std.sys.Token {raw:FROM_SIGNAL},readable)? }
+    Hub {home:base.clone(),program,port:bound,limit,lock:std.os.into_raw(move lock),unix:std.os.into_raw(move unix),tcp:std.os.into_raw(move tcp),poller}
+}
+
+priv fn listen_tcp(port: u16, fallback: bool) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    match try std.sys.Net.listen(std.sys.SocketAddr.localhost(port),std.sys.ListenOptions {}) {
+        .Ok(fd) => fd,
+        .Err(e) => {
+            if !fallback { fail e }
+            std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+        },
+    }
+}
+
+priv fn close_hub(move hub: std.sync.Shared<std.sync.Mutex<Hub>>) needs { HubNeeds } {
+    hub.with_mutex({ mut h => Hub.finish(mut h) })
+    std.sync.Shared.release_mutex(move hub)
+}
+
+/// The lock goes last, so the next daemon finds nothing of this one.
+pub fn Hub.finish(mut h: Hub) needs { HubNeeds } {
+    Hub.flush(mut h)
+    for id in h.peers.keys_view().to_vec() { Hub.close(mut h,id) }
+    std.sys.Poll.close(mut h.poller) ?? ()
+    drop_fd(h.unix)
+    drop_fd(h.tcp)
+    std.os.unlink_quiet("${h.home}/daemon.json")
+    std.os.unlink_quiet("${h.home}/daemon.sock")
+    drop_fd(h.lock)
+}

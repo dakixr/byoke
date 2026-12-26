@@ -6,22 +6,67 @@ pub struct Client { priv socket: str }
 
 pub fn Client.socket_path(c: Client) -> str { c.socket.clone() }
 
-priv fn open_request(c: Client,method: str,path: str,body: str) -> i32 needs { Net } fails { Error } {
+priv fn open_request(c: Client,method: str,path: str,body: str) -> i32 needs { Native,std.os.Libc } fails { Error } {
     if path.len()>8192 || !path.starts_with("/") || path.contains("\r") || path.contains("\n") || path.contains(" ") ||
         !["GET","POST","PATCH","PUT","DELETE"].any({ m => m==method }) { fail .Invalid }
     let raw = "$method /api/v1$path HTTP/1.1\r\nHost: yoke\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
-    let fd = Net.connect(c.socket,raw)
-    if fd<0 { fail .Unavailable }
-    fd
+    dial(c.socket,raw)?
 }
 
-pub fn Client.request(c: Client,method: str,path: str,body: str = "") -> std.json.Value needs { Net } fails { Error } {
+/// The longest any one step of a connection may take. Event streams send a heartbeat well within it.
+priv const PATIENCE_MS: i32 = 30000
+
+/// Connects to the uid-checked Unix endpoint and sends the request. No TCP token ever goes to a listener
+/// found through a discovery file, which may be stale.
+priv fn dial(path: str,request: [u8]) -> i32 needs { Native,std.os.Libc } fails { Error } {
+    let waits: i32 = 0
+    while true {
+        match try std.os.unix_connect_nonblocking(path) {
+            .Ok(fd) => {
+                if own_peer(fd) && send_request(fd,request) { return std.os.into_raw(move fd) }
+                std.os.close_quiet(move fd)
+                fail .Unavailable
+            },
+            // The daemon's queue is full.
+            .Err(e) => if (e.code!=std.os.EAGAIN && e.code!=std.os.EINPROGRESS) || waits>=PATIENCE_MS { fail .Unavailable },
+        }
+        let _ = std.os.term_poll(-1,0,20)
+        waits+=20
+    }
+    fail .Unavailable
+}
+
+priv fn send_request(fd: std.os.Fd,request: [u8]) -> bool needs { std.os.Libc } {
+    let at: u64 = 0
+    while at<request.len {
+        match try std.os.send(fd,request[at..request.len]) {
+            .Ok(n) => { if n==0 { return false }
+                at+=n },
+            .Err(e) => if e.code!=std.os.EAGAIN || std.os.term_poll(fd.borrow().raw_fd(),std.os.POLLOUT,PATIENCE_MS)<=0 { return false },
+        }
+    }
+    true
+}
+
+/// Bytes read, 0 at the end, -1 for a lost or silent daemon.
+priv fn receive_reply(fd: i32,mut buf: Vec<u8>) -> i64 needs { std.os.Libc } {
+    while true {
+        let n = std.os.Libc.read(fd,mut buf) catch { e => {
+            if !passing(e) || (e.code==std.os.EAGAIN && std.os.term_poll(fd,std.os.POLLIN,PATIENCE_MS)<=0) { return -1 }
+            continue
+        }}
+        return n
+    }
+    -1
+}
+
+pub fn Client.request(c: Client,method: str,path: str,body: str = "") -> std.json.Value needs { Native,std.os.Libc } fails { Error } {
     let fd = open_request(c,method,path,body)?
-    defer { Net.release(fd) }
+    defer { drop_fd(fd) }
     let all = std.bytes.Bytes.new()
     let buf = Vec.filled<u8>(16384,0)
     while true {
-        let n = Net.read(fd,mut buf)
+        let n = receive_reply(fd,mut buf)
         if n<0 || all.len()>33_554_432 { fail .Unavailable }
         if n==0 { break }
         all.push_bytes(buf.view_of()[0..n.to_u64()])
@@ -37,15 +82,15 @@ pub fn Client.request(c: Client,method: str,path: str,body: str = "") -> std.jso
 }
 
 /// Consume one lease or event stream until the callback returns false or the peer disconnects.
-pub fn Client.stream(c: Client,path: str,receive_event: |str,str| -> bool) needs { Net } fails { Error } {
+pub fn Client.stream(c: Client,path: str,receive_event: |str,str| -> bool) needs { Native,std.os.Libc } fails { Error } {
     let fd = open_request(c,"GET",path,"")?
-    defer { Net.release(fd) }
+    defer { drop_fd(fd) }
     let head = std.bytes.Bytes.new()
     let buf = Vec.filled<u8>(16384,0)
     let parser = http.SseParser.new()
     let opened = false
     while true {
-        let n = Net.read(fd,mut buf)
+        let n = receive_reply(fd,mut buf)
         if n<=0 { fail .Unavailable }
         let at: u64 = 0
         if !opened {
@@ -69,7 +114,7 @@ pub fn Client.stream(c: Client,path: str,receive_event: |str,str| -> bool) needs
     }
 }
 
-priv fn detached() needs { Net,std.sys.Env } fails { Error } {
+priv fn detached() needs { Native,std.os.Libc,std.sys.Env } fails { Error } {
     let env: str = ""
     for k in ["HOME","PATH","LANG","TMPDIR","TEMP","TMP","XDG_RUNTIME_DIR","BYOKE_DAEMON_PORT","HTTPS_PROXY","HTTP_PROXY","NO_PROXY","SSL_CERT_FILE","SSL_CERT_DIR",
         "YOKE_CODEX_API_KEY","YOKE_CODEX_BASE_URL","YOKE_CODEX_DOMAIN","YOKE_CODEX_MODEL","YOKE_CODEX_REASONING_EFFORT",
@@ -77,10 +122,10 @@ priv fn detached() needs { Net,std.sys.Env } fails { Error } {
         "OPENCODE_API_KEY","YOKE_OPENCODE_GO_BASE_URL","YOKE_OPENCODE_GO_MODEL_PREFIX","ZAI_API_KEY","YOKE_ZAI_BASE_URL"] {
         if std.sys.Env.var(k) is .Some(v) { env.push("$k=$v\0") }
     }
-    if Net.autostart(env)!=0 { fail .Unavailable }
+    if Native.autostart(std.os.self_path() ?? fail .Unavailable,env)!=0 { fail .Unavailable }
 }
 
-pub fn connect(autostart: bool = true) -> Client needs { Net,std.sys.Env,std.sys.Clock } fails { Error } {
+pub fn connect(autostart: bool = true) -> Client needs { Native,std.os.Libc,std.sys.Env,std.sys.Clock } fails { Error } {
     let home = std.sys.Env.var("HOME") ?? fail .Unavailable
     let c = Client {socket:"$home/.byoke/daemon.sock"}
     let restarting = false
@@ -93,7 +138,7 @@ pub fn connect(autostart: bool = true) -> Client needs { Net,std.sys.Env,std.sys
             if !restarting {
                 match try c.request("POST","/daemon/restart","{}") {
                     .Ok(_) => restarting=true,
-                    .Err(.Http {status:409,..}) => { Net.warn()
+                    .Err(.Http {status:409,..}) => { std.os.eprint("Warning: attaching to a busy daemon running a different build. Restart it when idle.\n") ?? ()
                         return c },
                     .Err(e) => fail e.clone(),
                 }
@@ -109,7 +154,7 @@ pub fn connect(autostart: bool = true) -> Client needs { Net,std.sys.Env,std.sys
     fail .Unavailable
 }
 
-pub fn Client.attach(c: Client,id: str,owner: str,env: Vec<(str,str)>) needs { Net } fails { Error } {
+pub fn Client.attach(c: Client,id: str,owner: str,env: Vec<(str,str)>) needs { Native,std.os.Libc } fails { Error } {
     if !store.is_session_id(id) { fail .Invalid }
     let vars = yoke.Obj.new()
     for pair in env { vars = vars.str(pair.0,pair.1) }

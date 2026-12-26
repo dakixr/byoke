@@ -1,6 +1,6 @@
 namespace daemon
 
-priv fn files(s: Server,r: Request) -> Response needs { Net } {
+priv fn files(s: Server,r: Request) -> Response needs { Net,Native } {
     let dir = r.query.lookup("directory") ?? s.home.clone()
     let path = param(r,"path")
     if !dir.starts_with("/") || path.starts_with("/") || path.split("/").contains("..") || path.len()>4096 {
@@ -9,7 +9,7 @@ priv fn files(s: Server,r: Request) -> Response needs { Net } {
     if r.path=="fs/read" {
         if path=="" { return bad() }
         let bytes = Vec.filled<u8>(8_388_608,0)
-        let n = Net.file(dir,path,mut bytes)
+        let n = Native.file(dir,path,mut bytes)
         if n<0 { return problem(404,"path_not_found") }
         let head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: sandbox\r\nContent-Disposition: attachment\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: $n\r\n\r\n"
         if Net.send(r.fd,head,0)!=0 || Net.send(r.fd,bytes.view_of()[0..n.to_u64()],1)!=0 { Net.close(r.fd) }
@@ -26,7 +26,7 @@ priv fn files(s: Server,r: Request) -> Response needs { Net } {
     while idx<dirs.len() && idx<256 && entries.len()<limit {
         let parent = dirs[idx].clone()
         idx+=1
-        let n = Net.list(dir,parent,mut buf)
+        let n = Native.list(dir,parent,mut buf)
         if n<0 {
             if idx==1 { return problem(404,"path_not_found") }
             continue
@@ -53,9 +53,9 @@ priv const REPOS_MAX: u64 = 200
 
 /// The files of a workspace that Git does not ignore, for `@` mentions. A large tree takes a
 /// moment to walk, so a worker does it and the listener goes on.
-priv fn start_listing(mut s: Server,r: Request) -> Response needs { Net,std.sys.Clock } {
+priv fn start_listing(mut s: Server,r: Request) -> Response needs { Net,Native,std.sys.Clock } {
     let dir=param(r,"directory")
-    if !dir.starts_with("/") || Net.directory(dir)==0 { return problem(400,"workspace_unavailable") }
+    if !dir.starts_with("/") || Native.directory(dir)==0 { return problem(400,"workspace_unavailable") }
     if s.menus.len()>=16 { return problem(503,"server_busy") }
     let fd=Net.spawn("")
     if fd<0 || Net.send(fd,"${yoke.Obj.new().str("operation","files").str("root",dir).done()}\n",0)!=0 {

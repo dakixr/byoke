@@ -1,0 +1,276 @@
+/// The daemon's connections: web and terminal clients, and one socket per worker.
+///
+/// All I/O is nonblocking and level-triggered. A peer is known by a serial number, never by its
+/// descriptor: the system reuses descriptors, so an old event could reach a newer connection.
+namespace daemon
+
+priv const FROM_UNIX: u64 = 0
+priv const FROM_TCP: u64 = 1
+priv const FROM_SIGNAL: u64 = 2
+priv const FIRST_PEER: i32 = 3
+/// Clients share a number of connections. Workers take as many as the computer has.
+priv const CLIENTS: u64 = 334
+priv const READ_SIZE: u64 = 65536
+priv const MAX_PENDING: u64 = 33_554_432
+priv const MAX_CLIENT_PENDING: u64 = 134_217_728
+priv const WATCH_READ: u8 = 1
+priv const WATCH_WRITE: u8 = 2
+
+@derive(Copy)
+priv enum Arrival {
+    /// Nothing came for a moment.
+    Quiet,
+    /// A signal asked the daemon to stop.
+    Stopped,
+    /// `size` bytes from `id` are in the buffer.
+    Data { id: i32, local: bool, size: u64 },
+    /// `id` has ended. The caller closes it.
+    Ended { id: i32 },
+}
+
+/// The owner's side of every connection. Only the daemon's one event loop uses it.
+priv service Net {
+    fn next(mut buf: Vec<u8>) -> Arrival;
+    /// Queues `data`. With `done` set, the peer ends once everything is out. Returns 0, or -1 for a lost peer.
+    fn send(id: i32, data: [u8], done: i32) -> i32;
+    /// Also ends the worker behind the peer.
+    fn close(id: i32);
+    /// Starts a worker. `env` holds NUL-terminated entries, or nothing to pass on the daemon's own.
+    fn spawn(env: str) -> i32;
+    /// A cancellation belongs to one turn. A late one must not cancel its successor.
+    fn cancel(id: i32, turn: u64);
+    fn control(id: i32, data: [u8]) -> i32;
+}
+
+priv struct Peer {
+    fd: i32
+    since: u64
+    local: bool = false
+    seen: bool = false
+    closing: bool = false
+    queued: bool = false
+    watch: u8 = 0
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    /// Zero for clients.
+    pid: i32 = 0
+    control: i32 = -1
+}
+
+priv struct Hub {
+    home: str
+    program: str
+    port: i32
+    limit: FileLimit
+    lock: i32
+    unix: i32
+    tcp: i32
+    poller: std.sys.Poller
+    peers: Map<i32,Peer> = Map.new()
+    serial: i32 = FIRST_PEER
+    clients: u64 = 0
+    events: Vec<std.sys.PollEvent> = []
+    at: u64 = 0
+    /// Peers with new output, and peers whose end the loop has not heard about.
+    dirty: Vec<i32> = []
+    ended: Vec<i32> = []
+    pending: u64 = 0
+    swept: u64 = 0
+    stopping: bool = false
+}
+
+priv bundle HubNeeds = { Native, std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.ProcSys }
+
+priv layer Connected(hub: view std.sync.Shared<std.sync.Mutex<Hub>>): Net needs { HubNeeds } {
+    fn next(mut buf: Vec<u8>) -> Arrival { hub.with_mutex({ mut h => h.next(mut buf) }) }
+    fn send(id: i32, data: [u8], done: i32) -> i32 { hub.with_mutex({ mut h => if h.send(id,data,done!=0) { 0 } else { -1 } }) }
+    fn close(id: i32) { hub.with_mutex({ mut h => h.close(id) }) }
+    fn spawn(env: str) -> i32 { hub.with_mutex({ mut h => h.spawn(env) ?? -1 }) }
+    fn cancel(id: i32, turn: u64) {
+        let packet = std.bytes.Bytes.new()
+        packet.push_u64_le(turn)
+        hub.with_mutex({ mut h => { let _ = h.tell(id,packet.view_of()) } })
+    }
+    fn control(id: i32, data: [u8]) -> i32 { hub.with_mutex({ mut h => if data.len<=READ_SIZE && h.tell(id,data) { 0 } else { -1 } }) }
+}
+
+priv fn Hub.next(mut h: Hub, mut buf: Vec<u8>) -> Arrival needs { HubNeeds } {
+    let waited = false
+    while true {
+        if h.stopping { return .Stopped }
+        h.flush()
+        while h.ended.len()>0 {
+            let id = h.ended.pop() ?? break
+            if h.peers.contains(id) { return .Ended {id} }
+        }
+        if h.at<h.events.len() {
+            let event = h.events[h.at]
+            h.at+=1
+            match event.token.raw {
+                FROM_UNIX => h.accept(true),
+                FROM_TCP => h.accept(false),
+                FROM_SIGNAL => h.stopping=true,
+                _ => if h.turn(event,mut buf) is .Some(arrival) { return arrival },
+            }
+            continue
+        }
+        h.sweep()
+        if h.ended.len()>0 { continue }
+        if waited { return .Quiet }
+        waited=true
+        h.at=0
+        let _ = std.sys.Poll.wait(mut h.poller,mut h.events,.Some(250_000_000)) ?? { h.events.clear()
+            0 }
+    }
+    .Quiet
+}
+
+/// Takes what one peer's event allows: some of its output, then one read.
+priv fn Hub.turn(mut h: Hub, event: std.sys.PollEvent, mut buf: Vec<u8>) -> Option<Arrival> needs { HubNeeds } {
+    let id = event.token.raw.to_i32()
+    // It was closed after this event was collected.
+    let p = h.peers.remove(id) ?? return .None
+    let alive = p.out.len()==0 || h.drain(mut p)
+    let arrival: Option<Arrival> = .None
+    if alive && !p.closing && (event.readable || event.hangup || event.error) {
+        let n = receive_some(p.fd,mut buf)
+        if n>0 {
+            p.seen=true
+            arrival=.Some(.Data {id,local:p.local,size:n.to_u64()})
+        }
+        if n<0 { alive=false }
+    }
+    if !(alive && h.watch(id,mut p)) { arrival=.Some(.Ended {id}) }
+    h.peers.insert(id,move p)
+    arrival
+}
+
+priv fn Hub.send(mut h: Hub, id: i32, data: [u8], done: bool) -> bool needs { HubNeeds } {
+    let p = h.peers.remove(id) ?? return false
+    // Readers that fall behind share a limit. A worker always reads its job.
+    let fits = p.out.len()+data.len<=MAX_PENDING && (p.pid!=0 || h.pending+data.len<=MAX_CLIENT_PENDING)
+    if fits {
+        p.out.push_bytes(data)
+        h.pending+=data.len
+        if done {
+            p.since=tick()
+            p.closing=true
+        }
+        if !p.queued {
+            p.queued=true
+            h.dirty.push(id)
+        }
+    } else {
+        // Its end then arrives like any other.
+        let _ = std.os.Libc.shutdown(p.fd,2) ?? 0
+    }
+    h.peers.insert(id,move p)
+    fits
+}
+
+/// Most output leaves here at once, without asking the system when the peer has room.
+pub fn Hub.flush(mut h: Hub) needs { HubNeeds } {
+    if h.dirty.len()==0 { return }
+    for id in std.mem.replace(mut h.dirty,[]) {
+        let p = h.peers.remove(id) ?? continue
+        p.queued=false
+        if !(h.drain(mut p) && h.watch(id,mut p)) { h.ended.push(id) }
+        h.peers.insert(id,move p)
+    }
+}
+
+/// Writes what the peer takes now. False once it is lost, or finished.
+priv fn Hub.drain(mut h: Hub, mut p: Peer) -> bool needs { std.os.Libc } {
+    while p.sent<p.out.len() {
+        let n = std.os.Libc.write(p.fd,p.out.view_range(p.sent,p.out.len())) catch { e => return passing(e) }
+        if n<=0 { return false }
+        p.sent+=n.to_u64()
+    }
+    h.pending-=p.out.len()
+    p.sent=0
+    // An idle peer does not hold on to a large buffer.
+    if p.out.len()>READ_SIZE { p.out=std.bytes.Bytes.new() } else { p.out.clear() }
+    !p.closing
+}
+
+priv fn Hub.watch(mut h: Hub, id: i32, mut p: Peer) -> bool needs { std.sys.Poll } {
+    let wanted = (if p.closing { 0 } else { WATCH_READ }) | (if p.out.len()>0 { WATCH_WRITE } else { 0 })
+    if wanted==p.watch { return true }
+    let interest = if wanted==WATCH_READ { std.sys.Interest.of(.Readable) } else if wanted==WATCH_WRITE { std.sys.Interest.of(.Writable) }
+        else { std.sys.Interest.of(.Readable).with(.Writable) }
+    let token = std.sys.Token {raw:id.to_u64()}
+    let done = if p.watch==0 { try std.sys.Poll.register(mut h.poller,p.fd,token,interest) } else { try std.sys.Poll.modify(mut h.poller,p.fd,token,interest) }
+    p.watch=wanted
+    done.is_ok()
+}
+
+priv fn Hub.accept(mut h: Hub, local: bool) needs { HubNeeds } {
+    let listener = std.os.from_raw(if local { h.unix } else { h.tcp })
+    defer { let _ = std.os.into_raw(move listener) }
+    for _i in 0..64 {
+        let fd = std.os.accept_nonblocking(listener) ?? return
+        // Only this user's own programs may use the Unix socket.
+        if h.clients>=CLIENTS || (local && !own_peer(fd)) {
+            std.os.close_quiet(move fd)
+            continue
+        }
+        h.clients+=1
+        let _ = h.join(Peer {fd:std.os.into_raw(move fd),since:tick(),local})
+    }
+}
+
+/// Gives the peer its number. One the system will not watch ends at once.
+pub fn Hub.join(mut h: Hub, move p: Peer) -> i32 needs { HubNeeds } {
+    let id = h.serial
+    while h.peers.contains(id) { id = if id==std.i32.MAX { FIRST_PEER } else { id+1 } }
+    h.serial = if id==std.i32.MAX { FIRST_PEER } else { id+1 }
+    if !h.watch(id,mut p) { h.ended.push(id) }
+    h.peers.insert(id,move p)
+    id
+}
+
+/// Sends one datagram to a worker's control socket.
+priv fn Hub.tell(h: Hub, id: i32, data: [u8]) -> bool needs { std.os.Libc } {
+    let p = h.peers.get_view(id) ?? return false
+    if p.control<0 { return false }
+    let n = std.os.Libc.write(p.control,data) ?? return false
+    n==data.len.to_i64()
+}
+
+/// Once a second: clients that never spoke, readers that never finish, and workers that ended.
+priv fn Hub.sweep(mut h: Hub) needs { HubNeeds } {
+    let now = tick()
+    if now<h.swept+1000 { return }
+    h.swept=now
+    for id in h.peers.keys_view().to_vec() {
+        let p = h.peers.get_view(id) ?? continue
+        if p.pid==0 && !p.seen && !p.closing && now>p.since+15000 { h.ended.push(id) }
+        if p.closing && now>p.since+30000 { h.ended.push(id) }
+    }
+}
+
+pub fn Hub.close(mut h: Hub, id: i32) needs { HubNeeds } {
+    let p = h.peers.remove(id) ?? return
+    if p.pid>0 { end_worker(p.pid) } else { h.clients-=1 }
+    if p.watch!=0 { std.sys.Poll.deregister(mut h.poller,p.fd) ?? () }
+    h.pending-=p.out.len()
+    drop_fd(p.control)
+    drop_fd(p.fd)
+}
+
+/// Bytes read, 0 when there are none yet, -1 at the end.
+priv fn receive_some(fd: i32, mut buf: Vec<u8>) -> i64 needs { std.os.Libc } {
+    let n = std.os.Libc.read(fd,mut buf) catch { e => return if passing(e) { 0 } else { -1 } }
+    if n>0 { n } else { -1 }
+}
+
+priv fn passing(e: std.os.Errno) -> bool { e.code==std.os.EAGAIN || e.code==std.os.EINTR }
+
+priv fn own_peer(fd: std.os.Fd) -> bool needs { Native, std.os.Libc } {
+    let peer = std.os.unix_peer(fd) ?? return false
+    peer.uid()==Native.getuid()
+}
+
+priv fn drop_fd(fd: i32) needs { std.os.Libc } {
+    if fd>=0 { std.os.close_quiet(std.os.from_raw(fd)) }
+}

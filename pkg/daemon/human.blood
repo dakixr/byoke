@@ -1,6 +1,6 @@
 namespace daemon
 
-priv layer Human(move mode: str, move manager: mcpclient.Manager, move provider: str, move model: str, move effort: str, move told: std.sync.Shared<std.sync.Mutex<Vec<yoke.Message>>>): yoke.Extensions needs { Net, std.sys.Stdio, mcpclient.Runtime, std.tasks.Tasks } {
+priv layer Human(move mode: str, move manager: mcpclient.Manager, move provider: str, move model: str, move effort: str, move told: std.sync.Shared<std.sync.Mutex<Vec<yoke.Message>>>): yoke.Extensions needs { Owner, std.sys.Stdio, mcpclient.Runtime, std.tasks.Tasks } {
     defer mcpclient.Manager.close(move manager)
     fn observed(kind: str,messages: Vec<yoke.Message>,tools: str,reply: yoke.Reply) {
         observe(provider,model,effort,kind,messages,tools,reply,if kind=="model_iteration" { unchanged(told,messages) } else { 0 })
@@ -33,7 +33,7 @@ priv layer Human(move mode: str, move manager: mcpclient.Manager, move provider:
 
 priv fn edit_tool(name: str) -> bool { ["write","edit","apply_patch"].any({ x => x==name }) }
 
-priv fn permission(call: yoke.ToolCall) -> bool needs { Net, std.sys.Stdio } {
+priv fn permission(call: yoke.ToolCall) -> bool needs { Owner, std.sys.Stdio } {
     let kind = if edit_tool(call.name) { "edit" } else if ["command_exec","python_exec","process_input","process_cancel"].any({ x => x==call.name }) { "execute" } else { "other" }
     let tool = yoke.Obj.new().str("title",call.name).str("toolCallId",call.id).str("kind",kind).raw("rawInput",(std.json.Value.parse(call.arguments) ?? .Null).encode()).done()
     emit(yoke.Obj.new().str("event","permission").str("permission",call.name).str("message","Run ${call.name}?").raw("toolCall",tool).done())

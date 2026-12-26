@@ -37,7 +37,7 @@ priv fn cold_model(skill: Option<str>) -> str {
 }
 
 /// Usage belongs to the model that wrote the summary, not to the session's model.
-priv layer Summarizer(move provider: str,move model: str,move effort: str): yoke.Extensions needs { Net } {
+priv layer Summarizer(move provider: str,move model: str,move effort: str): yoke.Extensions needs { Owner } {
     fn observed(kind: str,messages: Vec<yoke.Message>,tools: str,reply: yoke.Reply) { observe(provider,model,effort,kind,messages,tools,reply) }
     fn invoke(call: yoke.ToolCall) -> yoke.ToolResult { yoke.ToolResult.of(yoke.failure("'${call.name}' is unavailable here").done()) }
     fn drain() -> Vec<yoke.Message> { [] }
@@ -45,7 +45,7 @@ priv layer Summarizer(move provider: str,move model: str,move effort: str): yoke
 
 /// Runs the chosen model, or else the suggested one with the session's own model behind it.
 priv fn cold_start(mut s: yoke.Session,job: std.json.Value) -> bool
-    needs { Net,yoke.TurnNeeds,yoke.Extensions,yoke.Model,std.sys.Random,std.sys.Env } {
+    needs { Owner,yoke.TurnNeeds,yoke.Extensions,yoke.Model,std.sys.Random,std.sys.Env } {
     let chosen=std.json.Value.parse(field(job,"compactor")) ?? .Null
     let choice=if chosen.is_object() { chosen.clone() } else { job.get("suggested") ?? .Null }
     let effort=yoke.opt_str(choice,"effort") ?? field(choice,"reasoningEffort")
@@ -57,7 +57,7 @@ priv fn cold_start(mut s: yoke.Session,job: std.json.Value) -> bool
 
 /// Compacts with another model. Any failure leaves the conversation as it was.
 priv fn cold_compact_with(mut s: yoke.Session,provider: str,model: str,effort: str) -> bool
-    needs { Net,yoke.TurnNeeds,std.sys.Random,std.sys.Env } {
+    needs { Owner,yoke.TurnNeeds,std.sys.Random,std.sys.Env } {
     let other=provider_for(s.workspace.home,s.workspace.session_id,provider,model,if effort=="" { .None } else { .Some(effort.clone()) }) ?? return false
     let count=s.checkpoints.len()
     let usage=s.last_usage
@@ -70,7 +70,7 @@ priv fn cold_compact_with(mut s: yoke.Session,provider: str,model: str,effort: s
     false
 }
 
-priv fn summarize(mut s: yoke.Session) -> bool needs { Net,yoke.TurnNeeds,std.sys.Random,std.sys.Env } fails { yoke.ProviderError } {
+priv fn summarize(mut s: yoke.Session) -> bool needs { Owner,yoke.TurnNeeds,std.sys.Random,std.sys.Env } fails { yoke.ProviderError } {
     let p=s.provider.clone()
     let effort: str=(p.effort ?? "").clone()
     if p.name=="codex" {

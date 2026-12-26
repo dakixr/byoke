@@ -1,39 +1,8 @@
 namespace daemon
 
-pub shareable extern service Net {
-    priv fn browser(url: [u8]) -> i32 = "yb_browser";
-    priv fn document(path: [u8]) -> i32 = "yb_document";
-    priv fn emit(data: [u8]) = "yb_emit";
-    priv fn control(id: i32,data: [u8]) -> i32 = "yb_control";
-    priv fn instruction(mut buf: [u8]) -> i32 = "yb_instruction";
-    priv fn working(on: i32) = "yb_working";
-    priv fn rest() -> i32 = "yb_rest";
-    priv fn worker_init() -> i32 = "yb_worker_init";
-    priv fn warn() = "yb_warn";
-    priv fn connect(path: [u8], request: [u8]) -> i32 = "yb_connect";
-    priv fn read(fd: i32, mut out: [u8]) -> i64 = "yb_read";
-    priv fn release(fd: i32) = "yb_release";
-    priv fn autostart(env: [u8]) -> i32 = "yb_autostart";
-    priv fn list(root: [u8], path: [u8], mut out: [u8]) -> i64 = "yb_list";
-    priv fn file(root: [u8], path: [u8], mut out: [u8]) -> i64 = "yb_file";
-    priv fn materialize(id: [u8], data: [u8]) -> i32 = "yb_materialize";
-    priv fn pid() -> i32 = "yb_pid";
-    priv fn project(path: [u8]) -> i32 = "yb_project";
-    priv fn directory(path: [u8]) -> i32 = "yb_dir";
-    priv fn start(path: [u8], port: i32, fallback: i32) -> i32 = "yb_start";
-    priv fn publish(json: [u8]) -> i32 = "yb_publish";
-    priv fn next(mut id: i32, mut local: i32, mut buf: [u8]) -> i64 = "yb_next";
-    priv fn close(id: i32) = "yb_close";
-    priv fn send(id: i32, data: [u8], done: i32) -> i32 = "yb_send";
-    priv fn asset(id: i32, path: [u8]) -> i32 = "yb_asset";
-    priv fn spawn(env: [u8]) -> i32 = "yb_spawn";
-    priv fn stopped() -> u64 = "yb_stopped";
-    priv fn cancel(id: i32,turn: u64) = "yb_cancel";
-    priv fn reap() = "yb_reap";
-    priv fn finish() = "yb_finish";
-}
-
-priv bundle Needs = { Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Stdio }
+/// What every command here needs. The daemon's own loop adds its connections.
+priv bundle Basics = { Native, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Stdio }
+priv bundle Needs = { Net, Basics }
 
 priv struct Response { status: u64 = 200, body: str = "" }
 priv fn data(json: str) -> Response { Response { body: yoke.Obj.new().raw("data",json).done() } }
@@ -61,6 +30,28 @@ priv fn reply(fd: i32, r: Response) needs { Net } {
     let body = r.body
     let h = "HTTP/1.1 ${r.status} Response\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n"
     if Net.send(fd,h,0) != 0 || Net.send(fd,body,1) != 0 { Net.close(fd) }
+}
+
+/// A file of the web client.
+priv fn send_asset(fd: i32, path: str) -> bool needs { Net, Native } {
+    let asset = Native.asset(path)
+    if asset<0 { return false }
+    let mime = Vec.filled<u8>(64,0)
+    let long = Native.asset_type(asset,mut mime)
+    let kind = std.text.from_utf8_lossy(mime.view_of()[0..long])
+    // The names of bundled files change with their content.
+    let cache = if path.starts_with("/assets/app/") { "private, max-age=31536000, immutable" } else { "no-store" }
+    let size = Native.asset_size(asset)
+    let sent = Net.send(fd,"HTTP/1.1 200 OK\r\nCache-Control: $cache\r\nConnection: close\r\nContent-Type: $kind\r\nContent-Length: $size\r\n\r\n",0)==0
+    let part = Vec.filled<u8>(READ_SIZE,0)
+    let at: u64 = 0
+    while sent && at<size {
+        let n = Native.asset_read(asset,at,mut part)
+        at+=n
+        sent=n>0 && Net.send(fd,part.view_of()[0..n],0)==0
+    }
+    if !sent || Net.send(fd,"",1)!=0 { Net.close(fd) }
+    true
 }
 
 priv struct Request {
@@ -102,7 +93,7 @@ priv fn decode(s: str, query: bool = true) -> Option<str> {
 }
 
 priv struct Packet { bytes: std.bytes.Bytes, at: u64, end: u64 = 0, size: u64 = 0 }
-priv fn parse_packet(mut p: Packet, fd: i32, local: bool, port: i32, token: str) -> Option<Request> needs { Net } fails { Response } {
+priv fn parse_packet(mut p: Packet, fd: i32, local: bool, port: i32, token: str) -> Option<Request> needs { Net, Native } fails { Response } {
     let buf = p.bytes.view_of()
     if buf.len()<4 { return .None }
     if p.end == 0 {
@@ -148,7 +139,7 @@ priv fn parse_packet(mut p: Packet, fd: i32, local: bool, port: i32, token: str)
     }
     if first[0] == "GET" && !path.starts_with("/api/") {
         let asset = if path == "/" || path == "/new" || path == "/settings" || (path.starts_with("/session/") && store.is_session_id(path[9..path.len()])) { "/index.html" } else { path.clone() }
-        if Net.asset(fd,asset) == 1 { fail Response { status: 0 } }
+        if send_asset(fd,asset) { fail Response { status: 0 } }
         fail missing()
     }
     if !local && !(first[0] == "GET" && (path == "/api/v1/health" || path == "/api/v1/openapi.json" || path == "/api/v1/daemon/identity")) &&

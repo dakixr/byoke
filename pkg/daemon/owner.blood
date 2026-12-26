@@ -1,0 +1,86 @@
+/// The worker's side of its two sockets: events go out on stdout, and orders arrive on descriptor 3.
+namespace daemon
+
+priv const CONTROL: i32 = 3
+
+priv shareable service Owner {
+    /// Two tasks send events. Each arrives whole.
+    fn emit(data: [u8]);
+    /// The next order to a process, or 0. A cancellation is kept for `stopped`.
+    fn instruction(mut buf: Vec<u8>) -> u64;
+    /// The last turn the owner cancelled.
+    fn stopped() -> u64;
+    fn working(on: bool);
+    /// Without work or processes, sleeps until the owner speaks or work starts.
+    /// False when the caller must keep watching.
+    fn rest() -> bool;
+}
+
+priv struct Link {
+    output: std.sync.Mutex<bool>
+    cancelled: std.sync.Atomic<u64>
+    busy: std.sync.Atomic<bool>
+    /// A socket pair that wakes `rest`.
+    bell: i32
+    ear: i32
+}
+
+priv layer Linked(move link: std.sync.Shared<Link>): Owner needs { std.os.Libc, std.sys.Poll } {
+    defer close_link(move link)
+    fn emit(data: [u8]) {
+        link.with({ l => l.output.with({ mut open => if open { open=(try std.os.write_raw_all(1,data)).is_ok() } }) })
+    }
+    fn instruction(mut buf: Vec<u8>) -> u64 {
+        let n = (std.os.Libc.read(CONTROL,mut buf) ?? 0).to_u64()
+        if n!=8 { return n }
+        let turn: u64 = 0
+        for i in 0..8 { turn=turn*256+buf[7-i].to_u64() }
+        link.with({ l => l.cancelled.store(turn,.SeqCst) })
+        0
+    }
+    fn stopped() -> u64 { link.with({ l => l.cancelled.load(.SeqCst) }) }
+    fn working(on: bool) {
+        link.with({ l => l.busy.store(on,.SeqCst) })
+        if on { let _ = std.os.Libc.write(link.with({ l => l.bell }),".") ?? 0 }
+    }
+    fn rest() -> bool {
+        let ear = link.with({ l => l.ear })
+        let drop: [u8; 16] = [0;16]
+        while (std.os.Libc.read(ear,mut drop) ?? 0)>0 {}
+        if link.with({ l => l.busy.load(.SeqCst) }) { return false }
+        (try wait_for_owner(ear)).ok() ?? false
+    }
+}
+
+priv fn close_link(move link: std.sync.Shared<Link>) {
+    std.sync.Shared.release_with(move link) { move l => {
+        let Link {output,cancelled:_,busy:_,bell:_,ear:_} = l
+        let _ = std.sync.Mutex.into_inner(move output)
+    } }
+}
+
+/// A closed owner stays readable. Its end is noticed elsewhere, so this must not count as rest.
+priv fn wait_for_owner(ear: i32) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let readable = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register(mut poller,CONTROL,std.sys.Token {raw:0},readable)?
+    std.sys.Poll.register(mut poller,ear,std.sys.Token {raw:1},readable)?
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut poller,mut events,.None)?
+    !events.any({ e => e.token.raw==0 && (e.hangup || e.error) })
+}
+
+/// `args` are the owner's process and the file limit from before it raised its own. A daemon up to 0.19.1 whose
+/// program was replaced while it was busy passes none.
+priv fn open_link(args: Vec<str>) -> Option<std.sync.Shared<Link>> needs { Native, std.os.Libc } {
+    let parent = std.num.parse_u64(args.get_cloned(0) ?? "0") ?? return .None
+    if parent>std.i32.MAX.to_u64() || Native.follow_parent(parent.to_i32())!=0 { return .None }
+    let soft = std.num.parse_u64(args.get_cloned(1) ?? "") ?? 0
+    let hard = std.num.parse_u64(args.get_cloned(2) ?? "") ?? 0
+    if soft>0 { let _ = try Native.setrlimit(file_limit_kind(),FileLimit {soft,hard}) }
+    std.os.fcntl_nonblocking(CONTROL,true) ?? return .None
+    let (bell,ear) = std.os.unix_pair_nonblocking() ?? return .None
+    .Some(std.sync.Shared.new(Link {output:std.sync.Mutex.new(true),cancelled:std.sync.Atomic.new(0),busy:std.sync.Atomic.new(false),
+        bell:std.os.into_raw(move bell),ear:std.os.into_raw(move ear)}))
+}

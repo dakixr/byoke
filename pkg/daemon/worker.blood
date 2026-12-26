@@ -18,7 +18,7 @@ priv fn read_line() -> str needs { std.sys.Stdio } {
     ""
 }
 
-priv fn emit(json: str) needs { Net } { Net.emit("$json\n") }
+priv fn emit(json: str) needs { Owner } { Owner.emit("$json\n") }
 
 
 priv fn serialized(m: yoke.Message) -> str {
@@ -52,8 +52,12 @@ priv fn unpack(item: std.json.Value) -> yoke.Message fails { store.Error } {
     m
 }
 
-priv fn work() -> u8 needs { Net, yoke.TurnNeeds, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.os.Libc } {
-    if Net.worker_init()!=0 { return 1 }
+priv fn work(args: Vec<str>) -> u8 needs { Native, yoke.TurnNeeds, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.os.Libc } {
+    let link = open_link(args) ?? return 1
+    provide { Linked(move link) } { work_for_owner() }
+}
+
+priv fn work_for_owner() -> u8 needs { Owner, Native, yoke.TurnNeeds, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.os.Libc } {
     let job = std.json.Value.parse(read_line()) ?? return 1
     if field(job,"operation")=="mcp" {
         let result=provide { mcpclient.Live } { menu(job) }
@@ -84,7 +88,7 @@ priv fn work() -> u8 needs { Net, yoke.TurnNeeds, std.sys.Env, std.sys.Stdio, st
             code
         }
         token.cancel()
-        Net.working(1)
+        Owner.working(true)
         std.tasks.Task.join_ok(move monitor)
         std.tasks.Task.join_ok(move watcher)
         status
@@ -124,7 +128,7 @@ priv fn title_reply(s: yoke.Session,messages: Vec<yoke.Message>) -> yoke.Reply
 
 /// `prompt` is the turn that is running now, or empty for a saved conversation.
 priv fn name_session(mut s: yoke.Session,job: std.json.Value) -> Option<str>
-    needs { Net, yoke.TurnNeeds, yoke.Extensions, yoke.Model, std.sys.Random, std.sys.Env } {
+    needs { yoke.TurnNeeds, yoke.Extensions, yoke.Model, std.sys.Random, std.sys.Env } {
     let files=job.get("attachments") ?? .Null
     if field(job,"prompt")!="" || files.len()>0 { s.messages.push(with_files(s.workspace.home,field(job,"prompt"),files)?) }
     let context=yoke.request_messages(s)
@@ -140,7 +144,7 @@ priv fn name_session(mut s: yoke.Session,job: std.json.Value) -> Option<str>
 }
 
 priv fn execute(mut s: yoke.Session,job: std.json.Value,epoch: store.ProviderEpoch) -> u8
-    needs { Net, yoke.TurnNeeds, yoke.Extensions, yoke.Model, std.sys.Random, std.sys.Env } {
+    needs { Owner, Native, yoke.TurnNeeds, yoke.Extensions, yoke.Model, std.sys.Random, std.sys.Env } {
     let before = s.messages.len()
     let prompt = field(job,"prompt")
     if field(job,"operation")=="shell" {
@@ -229,7 +233,7 @@ priv fn execute(mut s: yoke.Session,job: std.json.Value,epoch: store.ProviderEpo
 }
 
 priv fn dispatch(mut session: yoke.Session, mut job: std.json.Value,manager: mcpclient.Manager,mut epoch: store.ProviderEpoch,told: std.sync.Shared<std.sync.Mutex<Vec<yoke.Message>>>) -> u8
-    needs { Net, yoke.TurnNeeds, mcpclient.Runtime, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+    needs { Owner, Native, yoke.TurnNeeds, mcpclient.Runtime, std.sys.Random, std.sys.Env, std.sys.Stdio } {
     let p = session.provider.clone()
     try {
         if p.name == "codex" {
@@ -272,13 +276,13 @@ priv fn provider_for(home: str,session: str,provider: str,model: str,effort: Opt
     })
 }
 
-priv fn prepare(job: std.json.Value, binary: str) -> Option<(yoke.Session,store.ProviderEpoch)> needs { Net,yoke.TurnNeeds,std.sys.Env } {
+priv fn prepare(job: std.json.Value, binary: str) -> Option<(yoke.Session,store.ProviderEpoch)> needs { Native, yoke.TurnNeeds, std.sys.Env } {
     let id = field(job,"id")
     let root = field(job,"root")
     let home = std.sys.Env.var("HOME") ?? return .None
     let files: Vec<str> = ["$home/.byoke/config.json"]
     let dirs: Vec<str> = []
-    if Net.project(root)!=0 {
+    if Native.project(root)!=0 {
         files.push("$root/.yoke/config.json")
         dirs.push("$root/.yoke/skills")
     }
@@ -347,7 +351,7 @@ priv fn prepare(job: std.json.Value, binary: str) -> Option<(yoke.Session,store.
 
 /// Rebuild the projection from the committed branch, keeping only runtime resources.
 priv fn jobs(mut session: yoke.Session, mut job: std.json.Value,manager: mcpclient.Manager,mut epoch: store.ProviderEpoch,told: std.sync.Shared<std.sync.Mutex<Vec<yoke.Message>>>) -> u8
-    needs { Net,yoke.TurnNeeds,yoke.Model,mcpclient.Runtime,std.sys.Random,std.sys.Env,std.sys.Stdio } {
+    needs { Owner, Native, yoke.TurnNeeds,yoke.Model,mcpclient.Runtime,std.sys.Random,std.sys.Env,std.sys.Stdio } {
     while true {
         manager.set_policy(overrides(job.get("mcp") ?? .Null))
         let mode = field(job,"mode")
@@ -355,9 +359,9 @@ priv fn jobs(mut session: yoke.Session, mut job: std.json.Value,manager: mcpclie
         let provider=session.provider.name.clone()
         let model=session.provider.model.clone()
         let effort=(session.provider.effort ?? "").clone()
-        Net.working(1)
+        Owner.working(true)
         let code=provide { Human(move mode,move handle,move provider,move model,move effort,told.share()) } { execute(mut session,job,epoch) }
-        Net.working(0)
+        Owner.working(false)
         if code!=0 { emit(yoke.Obj.new().str("event","failed").done()) }
         job=std.json.Value.parse(read_line()) ?? return 0
         let (fresh,next) = prepare(job, session.workspace.search_binary) ?? return 1
@@ -373,9 +377,9 @@ priv fn jobs(mut session: yoke.Session, mut job: std.json.Value,manager: mcpclie
     0
 }
 
-priv fn watch_cancel(turn: u64,token: std.tasks.CancelToken) needs { Net,std.tasks.Tasks } {
+priv fn watch_cancel(turn: u64,token: std.tasks.CancelToken) needs { Owner, std.tasks.Tasks } {
     while turn>0 && !std.tasks.scope_cancelled() {
-        if Net.stopped()==turn { token.cancel()
+        if Owner.stopped()==turn { token.cancel()
             break }
         std.tasks.sleep(std.time.millis(25)) ?? break
     }
